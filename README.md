@@ -164,3 +164,17 @@ Checked on 14 Dec 2026. `docs/verification.md` lists the vendor pages behind eac
 - Alibaba Cloud RAM API endpoint: https://www.alibabacloud.com/help/en/ram/developer-reference/api-ram-2015-05-01-endpoint
 - Alibaba Cloud ActionTrail audit events of IMS: https://www.alibabacloud.com/help/en/actiontrail/product-overview/audit-events-of-ims
 - Third-party research, not confirmed by HashiCorp: Aikido (https://aikido.dev/blog/stolen-hashicorp-release-keys-users-at-risk), Corgea (https://corgea.com/research/hashicorp-ci-bot-accounts-release-signing-secrets-theft-december-2026), BleepingComputer on wfx-loot (https://bleepingcomputer.com/news/security/hackers-compromise-4-800-github-accounts-to-steal-cloud-credentials)
+
+## Agent skills
+
+`Skills v0.9/` holds ten agent skills that package this investigation method for reuse in any CI/CD or IaC vendor breach. Each `.skill` file is a zip with a `SKILL.md`, references and small read-only scripts. See `Skills v0.9/skill-set-plan.md` for what each skill does and `Skills v0.9/release-log.md` for status. They are a 0.9 pre-release.
+
+Background and lessons learned: [Hunting a vendor breach, then turning the hunt into skills](https://securebyjitendra.in/insights/hunting-a-vendor-breach-with-skills).
+
+## Disclaimer
+
+This is an independent personal project. It is not affiliated with, endorsed by or reviewed by HashiCorp, IBM or any cloud provider, and it reflects no employer's views. Incident facts are as of the dates stated and may have changed; check the vendor's current bulletin. Third-party research is labelled as such. The toolkit is provided as is, without warranty: validate it in your own environment before relying on any output (see Validation status).
+
+## License
+
+MIT. See `LICENSE`.
