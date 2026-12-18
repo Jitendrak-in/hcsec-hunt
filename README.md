@@ -171,6 +171,10 @@ Checked on 14 Dec 2026. `docs/verification.md` lists the vendor pages behind eac
 
 Background and lessons learned: [Hunting a vendor breach, then turning the hunt into skills](https://securebyjitendra.in/insights/hunting-a-vendor-breach-with-skills).
 
+## How it was built
+
+Built with Claude as a coding and drafting partner. Design, review and validation are mine.
+
 ## Disclaimer
 
 This is an independent personal project. It is not affiliated with, endorsed by or reviewed by HashiCorp, IBM or any cloud provider, and it reflects no employer's views. Incident facts are as of the dates stated and may have changed; check the vendor's current bulletin. Third-party research is labelled as such. The toolkit is provided as is, without warranty: validate it in your own environment before relying on any output (see Validation status).
