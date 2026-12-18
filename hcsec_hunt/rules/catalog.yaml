@@ -1,0 +1,2626 @@
+# HCSEC-2026-64 detection rule catalogue.
+#
+# One source of truth for the detection engine, the threat-hunting matrix and the query packs.
+# Field reference:
+#   kind       sensitive  = always reported; classification follows attribution (approved run -> legitimate but unusual)
+#              routine    = normal during runs; reported only when unattributed, anomalous or an IOC matches
+#              anomaly    = fires only when every context in `requires` is true
+#              aggregate  = counted per `aggregate.by` group; fires at `aggregate.threshold`
+#              correlation, inventory, scanner, ioc, gap = produced by code paths named in `logic`
+#   principal  automation | automation_or_target | human | any
+#   match      source (normalized source_system), service, operations (case-insensitive), operation_regex, result
+#   where      predicates on event fields or attributes.*  (equals, in, regex, contains, any_in, truthy, exists)
+#   requires   context flags that must be true: no_run, unexpected_ip, unexpected_region, unexpected_user_agent,
+#              unexpected_subject, unexpected_auth, unexpected_caller, outside_window, suspension, ioc, dormant,
+#              non_protected_ref, new_credential_key
+#   basis      verified_doc = event names and field paths checked against vendor documentation on 2026-12-14,
+#                             then re-checked by an independent review the same day (docs/verification.md)
+#              needs_live   = names or field paths still to be confirmed against a live export
+
+rules:
+
+# ---------------------------------------------------------------- W1 AWS CloudTrail
+- id: AWS-STS-001
+  title: Web-identity federation into an automation role with no run behind it
+  workstream: W1
+  platform: aws
+  log_source: CloudTrail management events, sts.amazonaws.com (all Regions)
+  scenarios: [A]
+  attack: [T1078.004, T1550.001]
+  severity: high
+  kind: routine
+  principal: automation
+  match: {source: [cloudtrail], service: [sts.amazonaws.com], operations: [AssumeRoleWithWebIdentity], result: success}
+  logic: AssumeRoleWithWebIdentity into an inventoried role where no HCP Terraform or CI run for that identity and subject was active inside the tolerance window.
+  key_fields: eventTime, requestParameters.roleArn, userIdentity.userName (token sub), userIdentity.identityProvider, responseElements.credentials.accessKeyId, sourceIPAddress, userAgent
+  expected_evidence: Federation event, its issued session key, every API call made with that key, and the run index showing no matching run.
+  false_positives: Run history not collected for the workspace or repository; agent-based runs whose history sits in another organization; clock skew beyond tolerance.
+  escalation: Escalate when the session then performs IAM, logging, KMS or secret operations, or when the subject belongs to another organization.
+  telemetry: [cloudtrail_management, run_history]
+  queries: [aws/athena_cloudtrail.sql#AWS-STS-001, splunk/hunts.spl#AWS-STS-001]
+  basis: verified_doc
+
+- id: AWS-STS-002
+  title: Web-identity token whose subject falls outside the role's allowed pattern
+  workstream: W1
+  platform: aws
+  log_source: CloudTrail management events, sts.amazonaws.com
+  scenarios: [B]
+  attack: [T1078.004, T1484.002]
+  severity: high
+  kind: anomaly
+  principal: any
+  match: {source: [cloudtrail], service: [sts.amazonaws.com], operations: [AssumeRoleWithWebIdentity], result: any}
+  requires: [unexpected_subject]
+  logic: The token subject (organization, project, workspace, run phase, or GitHub repo and ref) does not match the identity inventory's allowed_subjects. Failed attempts count as probing.
+  key_fields: userIdentity.userName, userIdentity.principalId, requestParameters.roleArn, errorCode
+  expected_evidence: Subject value, role trust policy conditions, inventory pattern it failed.
+  false_positives: New workspace or repository not yet added to the inventory; renamed projects.
+  escalation: Successful assumption with a foreign subject is critical and indicates an over-broad trust policy.
+  telemetry: [cloudtrail_management]
+  queries: [aws/athena_cloudtrail.sql#AWS-STS-002]
+  basis: verified_doc
+
+- id: AWS-STS-003
+  title: HCP Terraform federation into AWS while HCP Terraform was suspended
+  workstream: W1
+  platform: aws
+  log_source: CloudTrail management events, sts.amazonaws.com
+  scenarios: [A]
+  attack: [T1078.004, T1199]
+  severity: critical
+  kind: anomaly
+  principal: any
+  match: {source: [cloudtrail], service: [sts.amazonaws.com], operations: [AssumeRoleWithWebIdentity], result: any}
+  requires: [suspension]
+  logic: Issuer is the HCP Terraform hostname and the event falls inside the configured suspension window (from 9 Dec 2026 16:13 UTC), when no legitimate run could request a token.
+  key_fields: userIdentity.identityProvider, userIdentity.userName, eventTime, sourceIPAddress
+  expected_evidence: Federation event timestamp after suspension start, issuer, subject, resulting session activity.
+  false_positives: Suspension window misconfigured; HashiCorp restoring service before the configured end.
+  escalation: Treat as a potential forged or replayed workload token; notify HashiCorp and revoke trust immediately.
+  telemetry: [cloudtrail_management]
+  queries: [aws/athena_cloudtrail.sql#AWS-STS-003, splunk/hunts.spl#AWS-STS-003]
+  basis: verified_doc
+
+- id: AWS-STS-004
+  title: Automation role assumed by an unexpected caller or from an unexpected network
+  workstream: W1
+  platform: aws
+  log_source: CloudTrail management events, sts.amazonaws.com
+  scenarios: [B]
+  attack: [T1078.004]
+  severity: high
+  kind: anomaly
+  principal: automation_or_target
+  match: {source: [cloudtrail], service: [sts.amazonaws.com], operations: [AssumeRole], result: any}
+  requires: [unexpected_caller]
+  logic: AssumeRole into an inventoried automation role (requestParameters.roleArn) by a caller outside allowed_callers.
+  key_fields: requestParameters.roleArn, requestParameters.roleSessionName, userIdentity.arn, sourceIPAddress
+  expected_evidence: Caller identity, target role, session name, subsequent activity of the issued key.
+  false_positives: Break-glass procedures; new pipeline not in inventory.
+  escalation: Escalate if the caller is a human identity or an account outside the organization.
+  telemetry: [cloudtrail_management]
+  queries: [aws/athena_cloudtrail.sql#AWS-STS-004]
+  basis: verified_doc
+
+- id: AWS-IAM-001
+  title: Long-lived IAM credentials created or re-enabled by an automation identity
+  workstream: W1
+  platform: aws
+  log_source: CloudTrail management events, iam.amazonaws.com (us-east-1)
+  scenarios: [F]
+  attack: [T1098.001]
+  severity: high
+  kind: sensitive
+  principal: automation
+  match: {source: [cloudtrail], service: [iam.amazonaws.com], operations: [CreateAccessKey, UpdateAccessKey, CreateLoginProfile, UpdateLoginProfile, CreateServiceSpecificCredential, UploadSSHPublicKey, UploadSigningCertificate], result: success}
+  logic: Persistence through new or reactivated long-lived credentials created by a Terraform or CI identity.
+  key_fields: eventName, requestParameters.userName, responseElements.accessKey.accessKeyId, userIdentity.arn, sourceIPAddress
+  expected_evidence: Credential creation event, target user, run attribution, later use of the new key ID.
+  false_positives: Terraform modules that manage aws_iam_access_key inside approved runs.
+  escalation: Any unattributed instance, or later use of the new key from outside the expected network.
+  telemetry: [cloudtrail_management]
+  queries: [aws/athena_cloudtrail.sql#AWS-IAM-001, aws/cli.sh#AWS-IAM-001]
+  basis: verified_doc
+
+- id: AWS-IAM-002
+  title: New IAM user or role created by an automation identity
+  workstream: W1
+  platform: aws
+  log_source: CloudTrail management events, iam.amazonaws.com
+  scenarios: [F]
+  attack: [T1136.003]
+  severity: medium
+  kind: sensitive
+  principal: automation
+  match: {source: [cloudtrail], service: [iam.amazonaws.com], operations: [CreateUser, CreateRole], result: success}
+  logic: Identity creation by Terraform or CI identities; approved runs downgrade to legitimate but unusual.
+  key_fields: requestParameters.userName, requestParameters.roleName, requestParameters.assumeRolePolicyDocument
+  expected_evidence: Creation event, trust policy of a new role, run attribution.
+  false_positives: Routine Terraform role creation in approved runs.
+  escalation: New role trusting an external account, a wildcard principal, or an OIDC provider outside inventory.
+  telemetry: [cloudtrail_management]
+  queries: [aws/athena_cloudtrail.sql#AWS-IAM-002]
+  basis: verified_doc
+
+- id: AWS-IAM-003
+  title: Role trust policy or identity provider changed
+  workstream: W1
+  platform: aws
+  log_source: CloudTrail management events, iam.amazonaws.com
+  scenarios: [E, F]
+  attack: [T1484.002, T1098.003]
+  severity: high
+  kind: sensitive
+  principal: any
+  match: {source: [cloudtrail], service: [iam.amazonaws.com], operations: [UpdateAssumeRolePolicy, CreateOpenIDConnectProvider, UpdateOpenIDConnectProviderThumbprint, AddClientIDToOpenIDConnectProvider, CreateSAMLProvider, UpdateSAMLProvider], result: success}
+  logic: Changes to who can assume a role, or to the identity providers that roles trust, by any principal.
+  key_fields: requestParameters.roleName, requestParameters.policyDocument, requestParameters.url, requestParameters.clientIDList
+  expected_evidence: Before and after trust documents (IAM get-role), change record, actor.
+  false_positives: Planned onboarding of new workspaces or repositories.
+  escalation: Wider sub or aud conditions, new provider URLs, or changes during the incident window without change records.
+  telemetry: [cloudtrail_management]
+  queries: [aws/athena_cloudtrail.sql#AWS-IAM-003]
+  basis: verified_doc
+
+- id: AWS-IAM-004
+  title: Permissions expanded by an automation identity
+  workstream: W1
+  platform: aws
+  log_source: CloudTrail management events, iam.amazonaws.com
+  scenarios: [E]
+  attack: [T1098.003]
+  severity: high
+  kind: sensitive
+  principal: automation
+  match: {source: [cloudtrail], service: [iam.amazonaws.com], operations: [AttachRolePolicy, AttachUserPolicy, AttachGroupPolicy, PutRolePolicy, PutUserPolicy, PutGroupPolicy, CreatePolicyVersion, SetDefaultPolicyVersion, AddUserToGroup, DeleteRolePermissionsBoundary, DeleteUserPermissionsBoundary], result: success}
+  escalate:
+    - {when: {field: attributes.policy_arn, regex: "(AdministratorAccess|IAMFullAccess|PowerUserAccess)$"}, severity: critical}
+  logic: Policy attachment, inline policy, new default policy version or removed permissions boundary by a Terraform or CI identity.
+  key_fields: requestParameters.policyArn, requestParameters.policyDocument, requestParameters.roleName
+  expected_evidence: Policy document added, target principal, run attribution.
+  false_positives: Terraform-managed IAM in approved runs.
+  escalation: Admin-equivalent policies, or escalation followed by credential creation.
+  telemetry: [cloudtrail_management]
+  queries: [aws/athena_cloudtrail.sql#AWS-IAM-004]
+  basis: verified_doc
+
+- id: AWS-IAM-005
+  title: Admin-equivalent managed policy attached by any principal
+  workstream: W1
+  platform: aws
+  log_source: CloudTrail management events, iam.amazonaws.com
+  scenarios: [E]
+  attack: [T1098.003]
+  severity: high
+  kind: sensitive
+  principal: any
+  match: {source: [cloudtrail], service: [iam.amazonaws.com], operations: [AttachRolePolicy, AttachUserPolicy, AttachGroupPolicy], result: success}
+  where:
+    - {field: attributes.policy_arn, regex: "(AdministratorAccess|IAMFullAccess)$"}
+  logic: AdministratorAccess or IAMFullAccess attached to any principal.
+  key_fields: requestParameters.policyArn, requestParameters.roleName, requestParameters.userName
+  expected_evidence: Attachment event, actor, change record.
+  false_positives: Break-glass role provisioning under change.
+  escalation: Any attachment without a covering change record.
+  telemetry: [cloudtrail_management]
+  queries: [aws/athena_cloudtrail.sql#AWS-IAM-005]
+  basis: verified_doc
+
+- id: AWS-LOG-001
+  title: CloudTrail logging stopped, deleted or narrowed
+  workstream: W1
+  platform: aws
+  log_source: CloudTrail management events, cloudtrail.amazonaws.com
+  scenarios: [G]
+  attack: [T1562.008]
+  severity: critical
+  kind: sensitive
+  principal: any
+  match: {source: [cloudtrail], service: [cloudtrail.amazonaws.com], operations: [StopLogging, DeleteTrail, UpdateTrail, PutEventSelectors, DeleteEventDataStore, StopEventDataStoreIngestion], result: success}
+  logic: Any change that stops or reduces audit logging.
+  key_fields: 'eventName, requestParameters.name (StopLogging, DeleteTrail, UpdateTrail), requestParameters.trailName and eventSelectors (PutEventSelectors), requestParameters.eventDataStore (DeleteEventDataStore, StopEventDataStoreIngestion), userIdentity.arn'
+  expected_evidence: Event, trail configuration before and after, gap in delivered logs.
+  false_positives: Approved logging re-architecture.
+  escalation: Always escalate unless a change record covers it.
+  telemetry: [cloudtrail_management]
+  queries: [aws/athena_cloudtrail.sql#AWS-LOG-001, splunk/hunts.spl#AWS-LOG-001]
+  basis: verified_doc
+
+- id: AWS-LOG-002
+  title: Detection services disabled or suppressed
+  workstream: W1
+  platform: aws
+  log_source: CloudTrail management events, guardduty, securityhub, config, ec2
+  scenarios: [G]
+  attack: [T1562.001, T1562.008]
+  severity: high
+  kind: sensitive
+  principal: any
+  match:
+    source: [cloudtrail]
+    service: [guardduty.amazonaws.com, securityhub.amazonaws.com, config.amazonaws.com, ec2.amazonaws.com]
+    operations: [DeleteDetector, UpdateDetector, DisassociateFromMasterAccount, DisassociateFromAdministratorAccount, DeleteMembers, StopMonitoringMembers, CreateFilter, UpdateFilter, CreateIPSet, UpdateIPSet, DisableSecurityHub, BatchDisableStandards, StopConfigurationRecorder, DeleteConfigurationRecorder, DeleteDeliveryChannel, DeleteFlowLogs]
+    result: success
+  logic: GuardDuty, Security Hub, AWS Config or VPC Flow Logs disabled, or GuardDuty suppression filters and trusted IP sets added.
+  key_fields: eventSource, eventName, requestParameters, userIdentity.arn
+  expected_evidence: Event and the configuration diff.
+  false_positives: Planned tuning of GuardDuty filters under change.
+  escalation: Disabled detectors or recorders without a change record.
+  telemetry: [cloudtrail_management]
+  queries: [aws/athena_cloudtrail.sql#AWS-LOG-002]
+  basis: verified_doc
+
+- id: AWS-SEC-001
+  title: Secrets read by an automation identity outside a run
+  workstream: W1
+  platform: aws
+  log_source: CloudTrail management events, secretsmanager and ssm
+  scenarios: [H]
+  attack: [T1555.006]
+  severity: high
+  kind: routine
+  principal: automation
+  match: {source: [cloudtrail], service: [secretsmanager.amazonaws.com, ssm.amazonaws.com], operations: [GetSecretValue, BatchGetSecretValue, GetParameter, GetParameters, GetParametersByPath], result: any}
+  logic: 'Secret reads that no run explains. Reads inside runs are expected for Terraform data sources. BatchGetSecretValue also writes one GetSecretValue entry per secret, so count secrets, not calls.'
+  key_fields: 'requestParameters.secretId (GetSecretValue), requestParameters.secretIdList or filters (BatchGetSecretValue), requestParameters.name (GetParameter), requestParameters.names (GetParameters), requestParameters.path (GetParametersByPath), requestParameters.withDecryption, userIdentity.accessKeyId'
+  expected_evidence: Secret ARNs read, session lineage, run index gap.
+  false_positives: Missing run history; application roles mistakenly inventoried as automation.
+  escalation: Reads of secrets the identity never read in the baseline period.
+  telemetry: [cloudtrail_management, run_history]
+  queries: [aws/athena_cloudtrail.sql#AWS-SEC-001]
+  basis: verified_doc
+
+- id: AWS-STATE-001
+  title: Terraform state objects read or written outside a run
+  workstream: W1
+  platform: aws
+  log_source: CloudTrail S3 data events on state buckets
+  scenarios: [H]
+  attack: [T1530]
+  severity: high
+  kind: routine
+  principal: any
+  match: {source: [cloudtrail], service: [s3.amazonaws.com], operations: [GetObject, PutObject, DeleteObject], result: any}
+  where:
+    - {field: attributes.is_state_object, truthy: true}
+  logic: Access to configured state bucket and key prefixes by an automation identity outside runs, or by any human principal.
+  key_fields: requestParameters.bucketName, requestParameters.key, userIdentity.arn, sourceIPAddress
+  expected_evidence: Object key, principal, session lineage. Requires S3 data events on state buckets.
+  false_positives: Engineers running terraform plan locally against remote state.
+  escalation: Reads from unknown networks or by identities with no relation to the workspace.
+  telemetry: [cloudtrail_s3_data]
+  queries: [aws/athena_cloudtrail.sql#AWS-STATE-001]
+  basis: verified_doc
+
+- id: AWS-NET-001
+  title: Security group opened to the internet
+  workstream: W1
+  platform: aws
+  log_source: CloudTrail management events, ec2.amazonaws.com
+  scenarios: [C]
+  attack: [T1562.007]
+  severity: medium
+  kind: sensitive
+  principal: any
+  match: {source: [cloudtrail], service: [ec2.amazonaws.com], operations: [AuthorizeSecurityGroupIngress, ModifySecurityGroupRules], result: success}
+  where:
+    - {field: attributes.opens_world, truthy: true}
+  logic: 'Ingress rule allowing 0.0.0.0/0 or ::/0. Detection searches the whole request, so it covers both request shapes.'
+  key_fields: 'requestParameters.groupId and ipPermissions (AuthorizeSecurityGroupIngress); GroupId and SecurityGroupRule.N with CidrIpv4 or CidrIpv6 (ModifySecurityGroupRules); userIdentity.arn'
+  expected_evidence: Rule content, actor, attribution.
+  false_positives: Public load balancer security groups managed in approved runs.
+  escalation: Management ports (22, 3389, 5985/5986) or unattributed changes.
+  telemetry: [cloudtrail_management]
+  queries: [aws/athena_cloudtrail.sql#AWS-NET-001]
+  basis: needs_live
+
+- id: AWS-S3-001
+  title: Bucket access policy, ACL or public-access block changed
+  workstream: W1
+  platform: aws
+  log_source: CloudTrail management events, s3.amazonaws.com
+  scenarios: [C, G]
+  attack: [T1530]
+  severity: medium
+  kind: sensitive
+  principal: any
+  match: {source: [cloudtrail], service: [s3.amazonaws.com], operations: [PutBucketPolicy, DeleteBucketPolicy, PutBucketAcl, PutBucketPublicAccessBlock, DeleteBucketPublicAccessBlock, PutBucketReplication, PutBucketLogging], result: success}
+  logic: Changes that can expose bucket contents or redirect copies.
+  key_fields: requestParameters.bucketName, requestParameters.bucketPolicy, requestParameters.PublicAccessBlockConfiguration
+  expected_evidence: Policy diff, bucket classification, actor.
+  false_positives: Terraform-managed bucket policies in approved runs.
+  escalation: State buckets, cross-account principals, or removed public-access blocks.
+  telemetry: [cloudtrail_management]
+  queries: [aws/athena_cloudtrail.sql#AWS-S3-001]
+  basis: needs_live
+
+- id: AWS-KMS-001
+  title: KMS key policy changed, key disabled or scheduled for deletion
+  workstream: W1
+  platform: aws
+  log_source: CloudTrail management events, kms.amazonaws.com
+  scenarios: [C, G]
+  attack: [T1485]
+  severity: high
+  kind: sensitive
+  principal: any
+  match: {source: [cloudtrail], service: [kms.amazonaws.com], operations: [PutKeyPolicy, ScheduleKeyDeletion, DisableKey], result: success}
+  logic: Key policy grants or destructive key operations.
+  key_fields: requestParameters.keyId, requestParameters.policy, requestParameters.pendingWindowInDays
+  expected_evidence: Key ID, policy diff, actor.
+  false_positives: Planned key rotation or decommissioning.
+  escalation: Keys protecting state, secrets or logs.
+  telemetry: [cloudtrail_management]
+  queries: [aws/athena_cloudtrail.sql#AWS-KMS-001]
+  basis: verified_doc
+
+- id: AWS-EC2-001
+  title: Instance access or command execution set up by an automation identity
+  workstream: W1
+  platform: aws
+  log_source: CloudTrail management events, ec2, ssm, ec2-instance-connect
+  scenarios: [F]
+  attack: [T1098.004, T1651]
+  severity: medium
+  kind: sensitive
+  principal: automation
+  match: {source: [cloudtrail], service: [ec2.amazonaws.com, ssm.amazonaws.com, ec2-instance-connect.amazonaws.com], operations: [CreateKeyPair, ImportKeyPair, GetPasswordData, ModifyInstanceAttribute, SendCommand, StartSession, SendSSHPublicKey], result: success}
+  logic: Key material, password retrieval, user-data changes or remote commands by Terraform or CI identities.
+  key_fields: 'eventName, requestParameters.instanceId (GetPasswordData, ModifyInstanceAttribute), requestParameters.instanceIds or targets and documentName (SendCommand), requestParameters.target (StartSession), requestParameters.userData'
+  expected_evidence: Target instances, documents run, attribution.
+  false_positives: Provisioners and SSM documents used by approved runs.
+  escalation: Commands on instances that hold credentials or run agents.
+  telemetry: [cloudtrail_management]
+  queries: [aws/athena_cloudtrail.sql#AWS-EC2-001]
+  basis: verified_doc
+
+- id: AWS-EXF-001
+  title: Snapshot or image shared outside the account
+  workstream: W1
+  platform: aws
+  log_source: CloudTrail management events, ec2 and rds
+  scenarios: [C]
+  attack: [T1537]
+  severity: high
+  kind: sensitive
+  principal: any
+  match: {source: [cloudtrail], service: [ec2.amazonaws.com, rds.amazonaws.com], operations: [ModifySnapshotAttribute, ModifyImageAttribute, ModifyDBSnapshotAttribute, ModifyDBClusterSnapshotAttribute], result: success}
+  logic: Sharing permissions added to EBS snapshots, AMIs or RDS snapshots.
+  key_fields: requestParameters.createVolumePermission, requestParameters.launchPermission, requestParameters.valuesToAdd
+  expected_evidence: Target account IDs, snapshot IDs, actor.
+  false_positives: Approved cross-account backup sharing.
+  escalation: Accounts outside the organization.
+  telemetry: [cloudtrail_management]
+  queries: [aws/athena_cloudtrail.sql#AWS-EXF-001]
+  basis: verified_doc
+
+- id: AWS-ORG-001
+  title: Organization guardrails weakened
+  workstream: W1
+  platform: aws
+  log_source: CloudTrail management events, organizations.amazonaws.com
+  scenarios: [E, G]
+  attack: [T1484.002]
+  severity: high
+  kind: sensitive
+  principal: any
+  match: {source: [cloudtrail], service: [organizations.amazonaws.com], operations: [LeaveOrganization, DetachPolicy, DisablePolicyType, DeletePolicy, UpdatePolicy], result: success}
+  logic: Service control policies detached, disabled, deleted or changed, or an account leaving the organization.
+  key_fields: requestParameters.policyId, requestParameters.targetId
+  expected_evidence: Policy and target, change record.
+  false_positives: Planned SCP changes.
+  escalation: Any unapproved change.
+  telemetry: [cloudtrail_management]
+  queries: [aws/athena_cloudtrail.sql#AWS-ORG-001]
+  basis: verified_doc
+
+- id: AWS-REC-001
+  title: Burst of denied calls by an automation identity
+  workstream: W1
+  platform: aws
+  log_source: CloudTrail management events, all services
+  scenarios: [B]
+  attack: [T1580, T1087.004]
+  severity: medium
+  kind: aggregate
+  principal: automation
+  match: {source: [cloudtrail], result: failure}
+  where:
+    - {field: error_code, regex: "(?i)(AccessDenied|UnauthorizedOperation|UnauthorizedAccess|Forbidden)"}
+  aggregate: {by: [identity_key, hour], threshold: 10}
+  logic: Ten or more denied calls in an hour (configurable) suggest enumeration with a stolen token or misuse.
+  key_fields: errorCode, eventSource, eventName, userIdentity.arn
+  expected_evidence: Denied operations, their spread across services, session lineage.
+  false_positives: Terraform plans with missing read permissions.
+  escalation: Denials concentrated on IAM, STS, KMS or secrets.
+  telemetry: [cloudtrail_management]
+  queries: [aws/athena_cloudtrail.sql#AWS-REC-001]
+  basis: verified_doc
+
+- id: AWS-IDN-001
+  title: Automation identity used through the console
+  workstream: W1
+  platform: aws
+  log_source: CloudTrail management events, signin.amazonaws.com and console sessions
+  scenarios: [B]
+  attack: [T1078.004, T1538]
+  severity: high
+  kind: sensitive
+  principal: automation
+  match: {source: [cloudtrail]}
+  where:
+    - {field: auth_mechanism, equals: console}
+  logic: ConsoleLogin or console-issued session credentials for an identity that should only run in pipelines.
+  key_fields: eventName, sessionCredentialFromConsole, additionalEventData.MFAUsed, sourceIPAddress
+  expected_evidence: Sign-in event, MFA flag, actions in the session.
+  false_positives: Break-glass use documented in a change.
+  escalation: Always investigate.
+  telemetry: [cloudtrail_management]
+  queries: [aws/athena_cloudtrail.sql#AWS-IDN-001]
+  basis: verified_doc
+
+- id: AWS-IDN-002
+  title: Automation identity active from an unexpected network
+  workstream: W1
+  platform: aws
+  log_source: CloudTrail management events
+  scenarios: [B]
+  attack: [T1078.004]
+  severity: high
+  kind: anomaly
+  principal: automation
+  match: {source: [cloudtrail]}
+  requires: [unexpected_ip]
+  aggregate: {by: [identity_key, source_ip], threshold: 1}
+  logic: Source IP outside allowed_source_cidrs for identities whose runners have fixed egress (agents, self-hosted runners).
+  key_fields: sourceIPAddress, userIdentity.accessKeyId, eventName
+  expected_evidence: IPs, first and last seen, operations from each IP.
+  false_positives: Runner egress changes; HCP-hosted runs, which have no fixed IPs and should not set allowed_source_cidrs.
+  escalation: IOC overlap or privileged operations from the new IP.
+  telemetry: [cloudtrail_management, identity_inventory]
+  queries: [aws/athena_cloudtrail.sql#AWS-IDN-002]
+  basis: verified_doc
+
+- id: AWS-IDN-003
+  title: Automation identity active in an unexpected Region
+  workstream: W1
+  platform: aws
+  log_source: CloudTrail management events
+  scenarios: [B]
+  attack: [T1078.004, T1535]
+  severity: medium
+  kind: anomaly
+  principal: automation
+  match: {source: [cloudtrail]}
+  requires: [unexpected_region]
+  aggregate: {by: [identity_key, region], threshold: 1}
+  logic: Activity outside allowed_regions.
+  key_fields: awsRegion, eventName
+  expected_evidence: Regions and operations.
+  false_positives: Global services logged in us-east-1; new Region rollouts.
+  escalation: Compute or IAM activity in unused Regions.
+  telemetry: [cloudtrail_management]
+  queries: [aws/athena_cloudtrail.sql#AWS-IDN-003]
+  basis: verified_doc
+
+- id: AWS-IDN-004
+  title: Automation identity using an unexpected client
+  workstream: W1
+  platform: aws
+  log_source: CloudTrail management events
+  scenarios: [B]
+  attack: [T1078.004]
+  severity: medium
+  kind: anomaly
+  principal: automation
+  match: {source: [cloudtrail]}
+  requires: [unexpected_user_agent]
+  aggregate: {by: [identity_key, user_agent], threshold: 1}
+  logic: User agent does not contain any expected_user_agents token (for example Terraform/ or terraform-provider-aws/).
+  key_fields: userAgent
+  expected_evidence: Distinct user agents, operations per agent.
+  false_positives: AWS-internal calls (AWS Internal, service principals); CLI steps in pipelines.
+  escalation: curl, python-requests, scanners, or the IOC user agent.
+  telemetry: [cloudtrail_management]
+  queries: [aws/athena_cloudtrail.sql#AWS-IDN-004]
+  basis: verified_doc
+
+- id: AWS-IDN-005
+  title: Static access key used by an identity expected to federate
+  workstream: W1
+  platform: aws
+  log_source: CloudTrail management events
+  scenarios: [B]
+  attack: [T1078.004, T1552.001]
+  severity: high
+  kind: anomaly
+  principal: automation
+  match: {source: [cloudtrail]}
+  requires: [unexpected_auth]
+  aggregate: {by: [identity_key, session_id], threshold: 1}
+  logic: Long-term AKIA key activity for an identity inventoried as OIDC-federated.
+  key_fields: userIdentity.accessKeyId, userIdentity.type
+  expected_evidence: Key ID, creation date (IAM), first use.
+  false_positives: Inventory error.
+  escalation: Always investigate the key's origin.
+  telemetry: [cloudtrail_management, identity_inventory]
+  queries: [aws/athena_cloudtrail.sql#AWS-IDN-005]
+  basis: verified_doc
+
+- id: AWS-IDN-006
+  title: Caller-identity check by an automation identity outside a run
+  workstream: W1
+  platform: aws
+  log_source: CloudTrail management events, sts.amazonaws.com
+  scenarios: [A, B]
+  attack: [T1087.004]
+  severity: medium
+  kind: routine
+  principal: automation
+  match: {source: [cloudtrail], service: [sts.amazonaws.com], operations: [GetCallerIdentity], result: any}
+  logic: Typical first call after credential theft; routine inside runs.
+  key_fields: sourceIPAddress, userAgent, userIdentity.accessKeyId
+  expected_evidence: Call, session lineage.
+  false_positives: Pipeline sanity checks outside tracked runs.
+  escalation: Followed by enumeration or privileged calls.
+  telemetry: [cloudtrail_management, run_history]
+  queries: [aws/athena_cloudtrail.sql#AWS-IDN-006]
+  basis: verified_doc
+
+# ---------------------------------------------------------------- W2 Azure and Entra ID
+- id: AZ-RBAC-001
+  title: Role assignment written by an automation identity
+  workstream: W2
+  platform: azure
+  log_source: Azure Activity Log (Administrative)
+  scenarios: [E]
+  attack: [T1098.003]
+  severity: high
+  kind: sensitive
+  principal: automation
+  match: {source: [azure_activity], operations: [Microsoft.Authorization/roleAssignments/write], result: success}
+  logic: RBAC grants made by Terraform or CI service principals.
+  key_fields: 'operationName, resourceId, properties.requestbody (a JSON string: parse it and read properties.roleDefinitionId and principalId case-insensitively, since clients send camelCase or PascalCase), claims appid, uti'
+  expected_evidence: Assignment scope, role, assignee, attribution.
+  false_positives: azurerm_role_assignment in approved runs.
+  escalation: Owner, User Access Administrator or RBAC Administrator at subscription or management-group scope.
+  telemetry: [azure_activity]
+  queries: [azure/sentinel.kql#AZ-RBAC-001, azure/cli.sh#AZ-RBAC-001]
+  basis: verified_doc
+
+- id: AZ-RBAC-002
+  title: Privileged Azure role granted by any principal
+  workstream: W2
+  platform: azure
+  log_source: Azure Activity Log (Administrative)
+  scenarios: [E]
+  attack: [T1098.003]
+  severity: high
+  kind: sensitive
+  principal: any
+  match: {source: [azure_activity], operations: [Microsoft.Authorization/roleAssignments/write], result: success}
+  where:
+    - {field: attributes.role_definition_guid, in: [8e3af657-a8ff-443c-a75c-2fe8c4bcb635, 18d7d88d-d35e-4fb5-a5c3-7773c20a72d9, f58310d9-a9f6-439a-9e8d-f62e7b41a168]}
+  logic: 'Owner, User Access Administrator or Role Based Access Control Administrator assigned. The role GUID comes from the request body, a JSON string whose key casing varies by client and which Activity Log does not always carry.'
+  key_fields: 'properties.requestbody parsed from its JSON string: Properties.RoleDefinitionId and Properties.PrincipalId (key casing varies by client)'
+  expected_evidence: Assignment, assignee, scope, change record.
+  false_positives: Planned privileged access provisioning.
+  escalation: Assignee is a service principal or external identity.
+  telemetry: [azure_activity]
+  queries: [azure/sentinel.kql#AZ-RBAC-002]
+  basis: needs_live
+
+- id: AZ-RBAC-003
+  title: Custom role definition created or changed
+  workstream: W2
+  platform: azure
+  log_source: Azure Activity Log (Administrative)
+  scenarios: [E]
+  attack: [T1098.003]
+  severity: high
+  kind: sensitive
+  principal: any
+  match: {source: [azure_activity], operations: [Microsoft.Authorization/roleDefinitions/write], result: success}
+  logic: Custom role permissions defined or widened.
+  key_fields: resourceId, properties.requestbody (permissions, assignableScopes)
+  expected_evidence: Role definition diff.
+  false_positives: Planned role engineering.
+  escalation: Wildcard actions or Microsoft.Authorization/* permissions.
+  telemetry: [azure_activity]
+  queries: [azure/sentinel.kql#AZ-RBAC-003]
+  basis: verified_doc
+
+- id: AZ-DEP-001
+  title: ARM deployment by an automation identity with no run behind it
+  workstream: W2
+  platform: azure
+  log_source: Azure Activity Log (Administrative)
+  scenarios: [A, C]
+  attack: [T1578]
+  severity: medium
+  kind: routine
+  principal: automation
+  match: {source: [azure_activity], operations: [Microsoft.Resources/deployments/write], result: any}
+  logic: The azurerm provider calls resource APIs directly, so template deployments by Terraform identities are unusual unless azurerm_resource_group_template_deployment is in use.
+  key_fields: resourceId (deployment name), claims appid, uti
+  expected_evidence: Deployment and template contents, attribution.
+  false_positives: Template deployment resources in approved runs.
+  escalation: Deployments that create identities, role assignments or network exposure.
+  telemetry: [azure_activity, run_history]
+  queries: [azure/sentinel.kql#AZ-DEP-001]
+  basis: verified_doc
+
+- id: AZ-KV-001
+  title: Key Vault access configuration changed
+  workstream: W2
+  platform: azure
+  log_source: Azure Activity Log (Administrative)
+  scenarios: [E, H]
+  attack: [T1555.006]
+  severity: high
+  kind: sensitive
+  principal: any
+  match: {source: [azure_activity], operations: [Microsoft.KeyVault/vaults/write, Microsoft.KeyVault/vaults/accessPolicies/write], result: success}
+  logic: Access policies, network rules or RBAC mode changed on a vault.
+  key_fields: resourceId, properties.requestbody
+  expected_evidence: Vault, policy diff, actor.
+  false_positives: Terraform-managed vault policies in approved runs.
+  escalation: New principals granted secret get or list.
+  telemetry: [azure_activity]
+  queries: [azure/sentinel.kql#AZ-KV-001]
+  basis: verified_doc
+
+- id: AZ-KV-002
+  title: Key Vault secrets read by an automation identity outside a run
+  workstream: W2
+  platform: azure
+  log_source: Key Vault diagnostic logs (AuditEvent)
+  scenarios: [H]
+  attack: [T1555.006]
+  severity: high
+  kind: routine
+  principal: automation
+  match: {source: [azure_keyvault], operations: [SecretGet, SecretList, KeyDecrypt, CertificateGet], result: any}
+  logic: Data-plane secret access with no run behind it. Needs vault diagnostic settings.
+  key_fields: operationName, identity.claim.appid, callerIpAddress, properties.id
+  expected_evidence: Secrets accessed, caller, run index gap.
+  false_positives: Applications sharing the automation identity.
+  escalation: Secrets for state backends, cloud credentials or tokens.
+  telemetry: [azure_keyvault_diagnostics, run_history]
+  queries: [azure/sentinel.kql#AZ-KV-002]
+  basis: needs_live
+
+- id: AZ-LOG-001
+  title: Diagnostic settings deleted or changed
+  workstream: W2
+  platform: azure
+  log_source: Azure Activity Log (Administrative)
+  scenarios: [G]
+  attack: [T1562.008]
+  severity: high
+  kind: sensitive
+  principal: any
+  match: {source: [azure_activity], operations: [Microsoft.Insights/DiagnosticSettings/Delete, Microsoft.Insights/DiagnosticSettings/Write], result: success}
+  escalate:
+    - {when: {field: operation, regex: "(?i)/delete$"}, severity: critical}
+  logic: Log export removed or redirected.
+  key_fields: resourceId, operationName, claims appid
+  expected_evidence: Setting, destination before and after.
+  false_positives: Log platform migrations.
+  escalation: Deletion on subscriptions, Entra or Key Vault.
+  telemetry: [azure_activity]
+  queries: [azure/sentinel.kql#AZ-LOG-001]
+  basis: verified_doc
+
+- id: AZ-LOG-002
+  title: Defender, policy or lock guardrails weakened
+  workstream: W2
+  platform: azure
+  log_source: Azure Activity Log (Administrative)
+  scenarios: [G]
+  attack: [T1562.001]
+  severity: high
+  kind: sensitive
+  principal: any
+  match: {source: [azure_activity], operations: [Microsoft.Security/pricings/write, Microsoft.Authorization/policyAssignments/delete, Microsoft.Authorization/policyExemptions/write, Microsoft.Authorization/locks/delete], result: success}
+  logic: Defender plans changed, policy assignments removed, exemptions added or resource locks deleted.
+  key_fields: operationName, resourceId, properties.requestbody
+  expected_evidence: Control removed and its scope.
+  false_positives: Planned policy lifecycle work.
+  escalation: Changes touching logging, Key Vault or identity scopes.
+  telemetry: [azure_activity]
+  queries: [azure/sentinel.kql#AZ-LOG-002]
+  basis: verified_doc
+
+- id: AZ-STG-001
+  title: Storage account keys or SAS listed by an automation identity outside a run
+  workstream: W2
+  platform: azure
+  log_source: Azure Activity Log (Administrative)
+  scenarios: [H]
+  attack: [T1552]
+  severity: high
+  kind: routine
+  principal: automation
+  match: {source: [azure_activity], operations: [Microsoft.Storage/storageAccounts/listkeys/action, Microsoft.Storage/storageAccounts/listAccountSas/action], result: success}
+  logic: The azurerm backend lists keys during runs unless Entra auth is used; outside runs this exposes state storage.
+  key_fields: resourceId, claims appid, uti
+  expected_evidence: Storage account, session lineage.
+  false_positives: Application identities that read keys at start-up.
+  escalation: State storage accounts.
+  telemetry: [azure_activity, run_history]
+  queries: [azure/sentinel.kql#AZ-STG-001]
+  basis: verified_doc
+
+- id: AZ-STG-002
+  title: Storage account key regenerated
+  workstream: W2
+  platform: azure
+  log_source: Azure Activity Log (Administrative)
+  scenarios: [F, G]
+  attack: [T1098.001]
+  severity: medium
+  kind: sensitive
+  principal: any
+  match: {source: [azure_activity], operations: [Microsoft.Storage/storageAccounts/regeneratekey/action], result: success}
+  logic: Key rotation that can lock out defenders or follow theft.
+  key_fields: resourceId, properties.requestbody.keyName
+  expected_evidence: Account, actor, change record.
+  false_positives: Planned rotation, including incident containment.
+  escalation: Rotation by an automation identity outside a run.
+  telemetry: [azure_activity]
+  queries: [azure/sentinel.kql#AZ-STG-002]
+  basis: needs_live
+
+- id: AZ-NET-001
+  title: Network security rule opened to the internet
+  workstream: W2
+  platform: azure
+  log_source: Azure Activity Log (Administrative)
+  scenarios: [C]
+  attack: [T1562.007]
+  severity: medium
+  kind: sensitive
+  principal: any
+  match: {source: [azure_activity], operations: [Microsoft.Network/networkSecurityGroups/securityRules/write, Microsoft.Network/networkSecurityGroups/write], result: success}
+  where:
+    - {field: attributes.opens_world, truthy: true}
+  logic: Inbound allow rule with source *, Internet, Any or 0.0.0.0/0, when the request body is logged.
+  key_fields: properties.requestbody.properties.sourceAddressPrefix, destinationPortRange, access, direction
+  expected_evidence: Rule definition and actor.
+  false_positives: Public front-end NSGs in approved runs.
+  escalation: Management ports or unattributed changes.
+  telemetry: [azure_activity]
+  queries: [azure/sentinel.kql#AZ-NET-001]
+  basis: needs_live
+
+- id: AZ-VM-001
+  title: VM command execution or extension installed by an automation identity
+  workstream: W2
+  platform: azure
+  log_source: Azure Activity Log (Administrative)
+  scenarios: [F]
+  attack: [T1651]
+  severity: medium
+  kind: sensitive
+  principal: automation
+  match: {source: [azure_activity], operations: [Microsoft.Compute/virtualMachines/runCommand/action, Microsoft.Compute/virtualMachines/runCommands/write, Microsoft.Compute/virtualMachines/extensions/write], result: success}
+  logic: Run Command or extensions pushed by Terraform or CI identities.
+  key_fields: resourceId, properties.requestbody
+  expected_evidence: VM, command or extension, attribution.
+  false_positives: Bootstrap extensions in approved runs.
+  escalation: Custom script extensions on hosts with secrets or agents.
+  telemetry: [azure_activity]
+  queries: [azure/sentinel.kql#AZ-VM-001]
+  basis: verified_doc
+
+- id: AZ-MI-001
+  title: Managed identity or its federated credential created or changed
+  workstream: W2
+  platform: azure
+  log_source: Azure Activity Log (Administrative)
+  scenarios: [F]
+  attack: [T1098.001, T1484.002]
+  severity: high
+  kind: sensitive
+  principal: any
+  match: {source: [azure_activity], operations: [Microsoft.ManagedIdentity/userAssignedIdentities/write, Microsoft.ManagedIdentity/userAssignedIdentities/federatedIdentityCredentials/write], result: success}
+  logic: New trust from an external issuer, or new user-assigned identities.
+  key_fields: resourceId, properties.requestbody.properties.issuer, subject, audiences
+  expected_evidence: Issuer and subject added.
+  false_positives: Planned workload onboarding.
+  escalation: Issuers or subjects outside inventory.
+  telemetry: [azure_activity]
+  queries: [azure/sentinel.kql#AZ-MI-001]
+  basis: needs_live
+
+- id: AZ-ENTRA-001
+  title: Credential added to an automation application or service principal
+  workstream: W2
+  platform: azure
+  log_source: Entra ID audit logs (ApplicationManagement)
+  scenarios: [F]
+  attack: [T1098.001]
+  severity: high
+  kind: sensitive
+  principal: automation_or_target
+  match: {source: [entra_audit], operation_regex: "^(Add service principal credentials|Update application.{1,4}Certificates and secrets management)", result: success}
+  logic: Secret or certificate added to an app or service principal that the inventory marks as automation.
+  key_fields: activityDisplayName, targetResources[].id, modifiedProperties (KeyDescription), initiatedBy
+  expected_evidence: Key ID added, actor, change record, first use of the new key in sign-in logs.
+  false_positives: Planned secret rotation.
+  escalation: Added by the application itself or by an unexpected owner.
+  telemetry: [entra_audit]
+  queries: [azure/sentinel.kql#AZ-ENTRA-001]
+  basis: needs_live
+
+- id: AZ-ENTRA-002
+  title: Federated identity credential changed on an app registration
+  workstream: W2
+  platform: azure
+  log_source: Entra ID audit logs (ApplicationManagement)
+  scenarios: [F]
+  attack: [T1484.002]
+  severity: high
+  kind: sensitive
+  principal: any
+  match: {source: [entra_audit], operation_regex: "^Update application$", result: success}
+  where:
+    - {field: attributes.modified_properties_text, regex: "(?i)federated"}
+  logic: 'Federated credentials on app registrations are logged as the activity Update application; the changed property names the federated credential (issuer, subject or audience trust added).'
+  key_fields: targetResources[].modifiedProperties, initiatedBy
+  expected_evidence: New issuer and subject values.
+  false_positives: Planned onboarding of HCP Terraform workspaces or GitHub repositories.
+  escalation: Subjects that widen beyond a workspace or branch.
+  telemetry: [entra_audit]
+  queries: [azure/sentinel.kql#AZ-ENTRA-002]
+  basis: needs_live
+
+- id: AZ-ENTRA-003
+  title: Owner added to an automation application or service principal
+  workstream: W2
+  platform: azure
+  log_source: Entra ID audit logs
+  scenarios: [E, F]
+  attack: [T1098]
+  severity: high
+  kind: sensitive
+  principal: automation_or_target
+  match: {source: [entra_audit], operations: [Add owner to application, Add owner to service principal], result: success}
+  logic: Owners can add credentials, so a new owner is a persistence path.
+  key_fields: targetResources, initiatedBy
+  expected_evidence: New owner identity and approval.
+  false_positives: Ownership hand-over.
+  escalation: Owners that are guests or other service principals.
+  telemetry: [entra_audit]
+  queries: [azure/sentinel.kql#AZ-ENTRA-003]
+  basis: verified_doc
+
+- id: AZ-ENTRA-004
+  title: Privileged permission or directory role granted to a service principal
+  workstream: W2
+  platform: azure
+  log_source: Entra ID audit logs
+  scenarios: [E]
+  attack: [T1098.003]
+  severity: high
+  kind: sensitive
+  principal: any
+  match: {source: [entra_audit], operations: [Add app role assignment to service principal, Add member to role, Add eligible member to role, Add delegated permission grant, Consent to application], result: success}
+  logic: Graph application permissions, directory roles or consents granted.
+  key_fields: targetResources, modifiedProperties (AppRole.Value, Role.DisplayName)
+  expected_evidence: Permission or role, grantee, actor.
+  false_positives: Approved app onboarding.
+  escalation: RoleManagement.ReadWrite.Directory, AppRoleAssignment.ReadWrite.All, Application.ReadWrite.All or Global Administrator.
+  telemetry: [entra_audit]
+  queries: [azure/sentinel.kql#AZ-ENTRA-004]
+  basis: needs_live
+
+- id: AZ-SIGNIN-001
+  title: Automation service principal signed in from an unexpected network
+  workstream: W2
+  platform: azure
+  log_source: Entra ID service principal and managed identity sign-in logs
+  scenarios: [B]
+  attack: [T1078.004]
+  severity: high
+  kind: anomaly
+  principal: automation
+  match: {source: [entra_signin]}
+  requires: [unexpected_ip]
+  aggregate: {by: [identity_key, source_ip], threshold: 1}
+  logic: Sign-in IP outside allowed_source_cidrs.
+  key_fields: IPAddress, AppId, ServicePrincipalId, ClientCredentialType, UniqueTokenIdentifier
+  expected_evidence: Sign-ins per IP, Activity Log calls joined on uti.
+  false_positives: Runner egress change.
+  escalation: IOC overlap or privileged follow-on activity.
+  telemetry: [entra_signin_sp]
+  queries: [azure/sentinel.kql#AZ-SIGNIN-001]
+  basis: verified_doc
+
+- id: AZ-SIGNIN-002
+  title: Automation service principal authenticated with an unexpected credential
+  workstream: W2
+  platform: azure
+  log_source: Entra ID service principal sign-in logs
+  scenarios: [B]
+  attack: [T1078.004, T1098.001]
+  severity: high
+  kind: anomaly
+  principal: automation
+  match: {source: [entra_signin]}
+  requires: [unexpected_auth]
+  aggregate: {by: [identity_key, auth_mechanism], threshold: 1}
+  logic: Client secret or certificate used where the inventory expects a federated credential, or a credential key ID not in known_key_ids.
+  key_fields: ClientCredentialType, ServicePrincipalCredentialKeyId, ServicePrincipalCredentialThumbprint
+  expected_evidence: Credential type and key ID, Entra audit event that added it.
+  false_positives: Inventory not updated after a planned change.
+  escalation: Always investigate the credential's origin.
+  telemetry: [entra_signin_sp, identity_inventory]
+  queries: [azure/sentinel.kql#AZ-SIGNIN-002]
+  basis: verified_doc
+
+- id: AZ-SIGNIN-003
+  title: Burst of failed sign-ins for an automation service principal
+  workstream: W2
+  platform: azure
+  log_source: Entra ID service principal sign-in logs
+  scenarios: [B]
+  attack: [T1110]
+  severity: medium
+  kind: aggregate
+  principal: automation
+  match: {source: [entra_signin], result: failure}
+  aggregate: {by: [identity_key, hour], threshold: 10}
+  logic: Ten or more failures an hour against one automation identity.
+  key_fields: ResultType, IPAddress, AppId
+  expected_evidence: Failure codes and IPs.
+  false_positives: Expired secrets in pipelines.
+  escalation: Failures from many IPs or IOC addresses.
+  telemetry: [entra_signin_sp]
+  queries: [azure/sentinel.kql#AZ-SIGNIN-003]
+  basis: verified_doc
+
+- id: AZ-SIGNIN-004
+  title: Automation service principal sign-in with no run behind it
+  workstream: W2
+  platform: azure
+  log_source: Entra ID service principal sign-in logs
+  scenarios: [A]
+  attack: [T1078.004, T1550.001]
+  severity: high
+  kind: routine
+  principal: automation
+  match: {source: [entra_signin], result: success}
+  logic: Sign-in by an inventoried automation service principal (federated, secret or certificate) with no HCP Terraform or CI run for that identity inside tolerance.
+  key_fields: TimeGenerated, AppId, ClientCredentialType, IPAddress, UniqueTokenIdentifier
+  expected_evidence: Sign-in, Activity Log calls on the same uti, run index gap.
+  false_positives: Missing run history; long-running applies.
+  escalation: Follow-on RBAC, Key Vault or diagnostic-setting operations.
+  telemetry: [entra_signin_sp, run_history]
+  queries: [azure/sentinel.kql#AZ-SIGNIN-004]
+  basis: verified_doc
+
+- id: AZ-SIGNIN-005
+  title: Automation user account signed in interactively
+  workstream: W2
+  platform: azure
+  log_source: Entra ID interactive sign-in logs
+  scenarios: [B]
+  attack: [T1078.004]
+  severity: high
+  kind: sensitive
+  principal: automation
+  match: {source: [entra_signin]}
+  where:
+    - {field: attributes.interactive, truthy: true}
+  logic: Legacy user-type automation accounts used interactively.
+  key_fields: UserPrincipalName, IsInteractive, AppDisplayName, IPAddress
+  expected_evidence: Sign-in and session activity.
+  false_positives: Documented break-glass use.
+  escalation: Always investigate.
+  telemetry: [entra_signin_user]
+  queries: [azure/sentinel.kql#AZ-SIGNIN-005]
+  basis: verified_doc
+
+- id: AZ-SIGNIN-006
+  title: HCP Terraform-federated sign-in while HCP Terraform was suspended
+  workstream: W2
+  platform: azure
+  log_source: Entra ID service principal sign-in logs
+  scenarios: [A]
+  attack: [T1078.004, T1199]
+  severity: critical
+  kind: anomaly
+  principal: automation
+  match: {source: [entra_signin], result: any}
+  requires: [suspension]
+  logic: Identity federates with the HCP Terraform issuer and signed in during the suspension window.
+  key_fields: TimeGenerated, AppId, ClientCredentialType, IPAddress
+  expected_evidence: Sign-in time after suspension start, follow-on Activity Log calls.
+  false_positives: Suspension window misconfigured.
+  escalation: Treat as potential token forgery; remove the federated credential.
+  telemetry: [entra_signin_sp]
+  queries: [azure/sentinel.kql#AZ-SIGNIN-006]
+  basis: verified_doc
+
+# ---------------------------------------------------------------- W3 Google Cloud
+- id: GCP-IAM-001
+  title: Service account key created or uploaded
+  workstream: W3
+  platform: gcp
+  log_source: Cloud Audit Logs, Admin Activity (iam.googleapis.com)
+  scenarios: [F]
+  attack: [T1098.001]
+  severity: high
+  kind: sensitive
+  principal: any
+  match: {source: [gcp_audit], operations: [google.iam.admin.v1.CreateServiceAccountKey, google.iam.admin.v1.UploadServiceAccountKey], result: success}
+  logic: Long-lived key material created for any service account.
+  key_fields: protoPayload.methodName, resourceName, authenticationInfo.principalEmail
+  expected_evidence: Key name, owning service account, actor.
+  false_positives: Legacy integrations still using keys, under change.
+  escalation: Keys for automation service accounts or any key created during the window.
+  telemetry: [gcp_admin_activity]
+  queries: [gcp/logging_filters.txt#GCP-IAM-001, gcp/bigquery.sql#GCP-IAM-001]
+  basis: verified_doc
+
+- id: GCP-IAM-002
+  title: Privileged role granted in an IAM policy
+  workstream: W3
+  platform: gcp
+  log_source: Cloud Audit Logs, Admin Activity (SetIamPolicy)
+  scenarios: [E]
+  attack: [T1098.003]
+  severity: high
+  kind: sensitive
+  principal: any
+  match: {source: [gcp_audit], operation_regex: "(?i)SetIamPolicy$", result: success}
+  where:
+    - field: attributes.added_roles
+      any_in: [roles/owner, roles/editor, roles/iam.serviceAccountTokenCreator, roles/iam.serviceAccountUser, roles/iam.serviceAccountKeyAdmin, roles/iam.serviceAccountAdmin, roles/resourcemanager.projectIamAdmin, roles/resourcemanager.folderAdmin, roles/resourcemanager.organizationAdmin, roles/iam.securityAdmin, roles/iam.workloadIdentityPoolAdmin, roles/iam.roleAdmin, roles/secretmanager.admin]
+  logic: Binding deltas that add owner, editor or impersonation-capable roles.
+  key_fields: serviceData.policyDelta.bindingDeltas (action, role, member), resourceName
+  expected_evidence: Role, member, resource, actor.
+  false_positives: Terraform-managed IAM in approved runs.
+  escalation: Members outside the organization's domains, or grants to automation identities by themselves.
+  telemetry: [gcp_admin_activity]
+  queries: [gcp/logging_filters.txt#GCP-IAM-002, gcp/bigquery.sql#GCP-IAM-002]
+  basis: needs_live
+
+- id: GCP-IAM-003
+  title: Service account or custom role created or changed by an automation identity
+  workstream: W3
+  platform: gcp
+  log_source: Cloud Audit Logs, Admin Activity (iam.googleapis.com)
+  scenarios: [E, F]
+  attack: [T1136.003, T1098.003]
+  severity: medium
+  kind: sensitive
+  principal: automation
+  match: {source: [gcp_audit], operations: [google.iam.admin.v1.CreateServiceAccount, google.iam.admin.v1.CreateRole, google.iam.admin.v1.UpdateRole], result: success}
+  logic: New identities or permission sets created by Terraform or CI.
+  key_fields: methodName, request, response.email
+  expected_evidence: Created object, attribution.
+  false_positives: Approved runs.
+  escalation: Roles with iam.* or resourcemanager.*SetIamPolicy permissions.
+  telemetry: [gcp_admin_activity]
+  queries: [gcp/logging_filters.txt#GCP-IAM-003]
+  basis: verified_doc
+
+- id: GCP-IAM-004
+  title: Workload identity pool or provider created or changed
+  workstream: W3
+  platform: gcp
+  log_source: Cloud Audit Logs, Admin Activity (iam.googleapis.com)
+  scenarios: [E, F]
+  attack: [T1484.002]
+  severity: high
+  kind: sensitive
+  principal: any
+  match: {source: [gcp_audit], operation_regex: "WorkloadIdentityPools\\.(Create|Update|Undelete)WorkloadIdentityPool(Provider)?$", result: success}
+  logic: Changes to which external issuers and subjects can mint Google credentials.
+  key_fields: methodName, request.workloadIdentityPoolProvider (oidc.issuerUri, attributeCondition)
+  expected_evidence: Issuer, attribute mapping and condition before and after.
+  false_positives: Planned onboarding.
+  escalation: Missing or widened attributeCondition.
+  telemetry: [gcp_admin_activity]
+  queries: [gcp/logging_filters.txt#GCP-IAM-004]
+  basis: needs_live
+
+- id: GCP-IMP-001
+  title: Service account token minted with no run behind it
+  workstream: W3
+  platform: gcp
+  log_source: Cloud Audit Logs, Data Access (iamcredentials.googleapis.com)
+  scenarios: [A]
+  attack: [T1550.001, T1528]
+  severity: high
+  kind: routine
+  principal: automation_or_target
+  match: {source: [gcp_audit], operations: [GenerateAccessToken, GenerateIdToken, SignJwt, SignBlob], result: success}
+  logic: Impersonation of an inventoried service account with no run for its federated subject. Requires Data Access logs for IAM.
+  key_fields: authenticationInfo.principalSubject or principalEmail, resourceName (service account), requestMetadata.callerIp
+  expected_evidence: Token event, subject, follow-on calls carrying serviceAccountDelegationInfo.
+  false_positives: Data Access logs partially enabled; run history missing.
+  escalation: Tokens followed by IAM or Secret Manager operations.
+  telemetry: [gcp_data_access_iam, run_history]
+  queries: [gcp/logging_filters.txt#GCP-IMP-001, gcp/bigquery.sql#GCP-IMP-001]
+  basis: verified_doc
+
+- id: GCP-IMP-002
+  title: Service account impersonated by an unexpected subject or caller
+  workstream: W3
+  platform: gcp
+  log_source: Cloud Audit Logs, Data Access (iamcredentials.googleapis.com)
+  scenarios: [B]
+  attack: [T1550.001]
+  severity: high
+  kind: anomaly
+  principal: automation_or_target
+  match: {source: [gcp_audit], operations: [GenerateAccessToken, GenerateIdToken, SignJwt, SignBlob], result: any}
+  requires: [unexpected_subject]
+  logic: The federated subject or caller does not match allowed_subjects for the impersonated account.
+  key_fields: authenticationInfo.principalSubject, resourceName
+  expected_evidence: Subject, pool, provider condition.
+  false_positives: Inventory gaps.
+  escalation: Successful impersonation by a foreign subject.
+  telemetry: [gcp_data_access_iam]
+  queries: [gcp/logging_filters.txt#GCP-IMP-002]
+  basis: verified_doc
+
+- id: GCP-IMP-003
+  title: HCP Terraform workload identity used while HCP Terraform was suspended
+  workstream: W3
+  platform: gcp
+  log_source: Cloud Audit Logs, Data Access (iamcredentials, sts)
+  scenarios: [A]
+  attack: [T1078.004, T1199]
+  severity: critical
+  kind: anomaly
+  principal: any
+  match: {source: [gcp_audit], operations: [GenerateAccessToken, GenerateIdToken, google.identity.sts.v1.SecurityTokenService.ExchangeToken], result: any}
+  requires: [suspension]
+  logic: Subject from the HCP Terraform issuer used during the suspension window.
+  key_fields: principalSubject, timestamp, callerIp
+  expected_evidence: Event after suspension start and follow-on activity.
+  false_positives: Suspension window misconfigured.
+  escalation: Treat as potential token forgery; disable the provider.
+  telemetry: [gcp_data_access_iam, gcp_data_access_sts]
+  queries: [gcp/logging_filters.txt#GCP-IMP-003]
+  basis: needs_live
+
+- id: GCP-STS-001
+  title: Workload identity token exchange with an unexpected subject
+  workstream: W3
+  platform: gcp
+  log_source: Cloud Audit Logs, Data Access (sts.googleapis.com, Admin Read)
+  scenarios: [B]
+  attack: [T1550.001]
+  severity: high
+  kind: anomaly
+  principal: any
+  match: {source: [gcp_audit], operations: [google.identity.sts.v1.SecurityTokenService.ExchangeToken], result: any}
+  requires: [unexpected_subject]
+  logic: External token exchanged with a subject outside inventory patterns.
+  key_fields: authenticationInfo.principalSubject, request.audience
+  expected_evidence: Subject, provider, follow-on impersonation.
+  false_positives: Inventory gaps.
+  escalation: Successful exchange followed by impersonation.
+  telemetry: [gcp_data_access_sts]
+  queries: [gcp/logging_filters.txt#GCP-STS-001]
+  basis: needs_live
+
+- id: GCP-SEC-001
+  title: Secret Manager secret accessed outside a run
+  workstream: W3
+  platform: gcp
+  log_source: Cloud Audit Logs, Data Access (secretmanager.googleapis.com)
+  scenarios: [H]
+  attack: [T1555.006]
+  severity: high
+  kind: routine
+  principal: automation
+  match: {source: [gcp_audit], operations: [google.cloud.secretmanager.v1.SecretManagerService.AccessSecretVersion], result: any}
+  logic: Secret version access by an automation identity with no run behind it.
+  key_fields: resourceName, principalEmail, serviceAccountDelegationInfo
+  expected_evidence: Secrets accessed and session lineage.
+  false_positives: Missing Data Access logs or run history.
+  escalation: Secrets never accessed in the baseline period.
+  telemetry: [gcp_data_access_secretmanager, run_history]
+  queries: [gcp/logging_filters.txt#GCP-SEC-001]
+  basis: verified_doc
+
+- id: GCP-STATE-001
+  title: Terraform state objects in Cloud Storage accessed outside a run
+  workstream: W3
+  platform: gcp
+  log_source: Cloud Audit Logs, Data Access (storage.googleapis.com DATA_READ/DATA_WRITE)
+  scenarios: [H]
+  attack: [T1530]
+  severity: high
+  kind: routine
+  principal: any
+  match: {source: [gcp_audit], operations: [storage.objects.get, storage.objects.create, storage.objects.delete], result: any}
+  where:
+    - {field: attributes.is_state_object, truthy: true}
+  logic: Access to configured state buckets outside runs or by humans.
+  key_fields: resourceName (projects/_/buckets/B/objects/K), principalEmail
+  expected_evidence: Object, principal, lineage.
+  false_positives: Local terraform plan by engineers.
+  escalation: Unknown networks or unrelated identities.
+  telemetry: [gcp_data_access_storage]
+  queries: [gcp/logging_filters.txt#GCP-STATE-001]
+  basis: needs_live
+
+- id: GCP-LOG-001
+  title: Log routing or audit configuration weakened
+  workstream: W3
+  platform: gcp
+  log_source: Cloud Audit Logs, Admin Activity (logging.googleapis.com, SetIamPolicy)
+  scenarios: [G]
+  attack: [T1562.008]
+  severity: high
+  kind: sensitive
+  principal: any
+  match: {source: [gcp_audit], operation_regex: "(?i)(google\\.logging\\.v2\\.ConfigServiceV2\\.(DeleteSink|UpdateSink|CreateExclusion|UpdateExclusion|DeleteBucket|UpdateBucket))|SetIamPolicy$", result: success}
+  where:
+    - {field: attributes.weakens_logging, truthy: true}
+  logic: Sinks deleted or redirected, exclusions added, buckets changed, or Data Access audit config removed.
+  key_fields: 'methodName, resourceName, serviceData.policyDelta.auditConfigDeltas (on the Resource Manager SetIamPolicy of the project, folder or organization)'
+  expected_evidence: Configuration diff and actor.
+  false_positives: Logging cost tuning under change.
+  escalation: Removal of audit configs for IAM, Secret Manager or Storage.
+  telemetry: [gcp_admin_activity]
+  queries: [gcp/logging_filters.txt#GCP-LOG-001]
+  basis: needs_live
+
+- id: GCP-ORG-001
+  title: Organization policy constraint changed
+  workstream: W3
+  platform: gcp
+  log_source: Cloud Audit Logs, Admin Activity
+  scenarios: [G]
+  attack: [T1484]
+  severity: medium
+  kind: sensitive
+  principal: any
+  match: {source: [gcp_audit], operation_regex: "(?i)(SetOrgPolicy|ClearOrgPolicy|OrgPolicy\\.(CreatePolicy|UpdatePolicy|DeletePolicy))$", result: success}
+  logic: Guardrails such as iam.disableServiceAccountKeyCreation relaxed.
+  key_fields: 'methodName (cloudresourcemanager setOrgPolicy or clearOrgPolicy, or orgpolicy v2 CreatePolicy, UpdatePolicy, DeletePolicy), resourceName, authenticationInfo.principalEmail'
+  expected_evidence: Constraint and new value.
+  false_positives: Planned policy work.
+  escalation: Key-creation, domain-restricted sharing or external IP constraints relaxed.
+  telemetry: [gcp_admin_activity]
+  queries: [gcp/logging_filters.txt#GCP-ORG-001]
+  basis: needs_live
+
+- id: GCP-NET-001
+  title: Firewall rule open to the internet
+  workstream: W3
+  platform: gcp
+  log_source: Cloud Audit Logs, Admin Activity (compute.googleapis.com)
+  scenarios: [C]
+  attack: [T1562.007]
+  severity: medium
+  kind: sensitive
+  principal: any
+  match: {source: [gcp_audit], operation_regex: "compute\\.firewalls\\.(insert|patch|update)$", result: any}
+  where:
+    - {field: attributes.opens_world, truthy: true}
+  logic: sourceRanges include 0.0.0.0/0.
+  key_fields: request.sourceRanges, request.allowed
+  expected_evidence: Rule and actor.
+  false_positives: Public load balancer health-check ranges are not 0.0.0.0/0; public services in approved runs.
+  escalation: SSH or RDP ports.
+  telemetry: [gcp_admin_activity]
+  queries: [gcp/logging_filters.txt#GCP-NET-001]
+  basis: needs_live
+
+- id: GCP-CMP-001
+  title: SSH key or startup script injected through instance metadata
+  workstream: W3
+  platform: gcp
+  log_source: Cloud Audit Logs, Admin Activity (compute.googleapis.com)
+  scenarios: [F]
+  attack: [T1098.004]
+  severity: medium
+  kind: sensitive
+  principal: automation
+  match: {source: [gcp_audit], operation_regex: "compute\\.(instances\\.setMetadata|projects\\.setCommonInstanceMetadata)$", result: success}
+  logic: 'Metadata changes by Terraform or CI identities. The audit log omits the metadata values, so read the instance''s or project''s current metadata (read-only) to see whether SSH keys or startup scripts were added.'
+  key_fields: 'methodName, resourceName, authenticationInfo.principalEmail. Compute Engine does not log the metadata values'
+  expected_evidence: Keys or scripts added.
+  false_positives: Approved runs managing metadata.
+  escalation: Project-wide SSH keys.
+  telemetry: [gcp_admin_activity]
+  queries: [gcp/logging_filters.txt#GCP-CMP-001]
+  basis: verified_doc
+
+- id: GCP-IDN-001
+  title: Automation service account active from an unexpected network or client
+  workstream: W3
+  platform: gcp
+  log_source: Cloud Audit Logs
+  scenarios: [B]
+  attack: [T1078.004]
+  severity: high
+  kind: anomaly
+  principal: automation
+  match: {source: [gcp_audit]}
+  requires: [unexpected_ip]
+  aggregate: {by: [identity_key, source_ip], threshold: 1}
+  logic: callerIp outside allowed_source_cidrs.
+  key_fields: requestMetadata.callerIp, callerSuppliedUserAgent
+  expected_evidence: IPs, operations, delegation chain.
+  false_positives: Google-internal callers (private, gce-internal-ip) are excluded.
+  escalation: IOC overlap.
+  telemetry: [gcp_admin_activity]
+  queries: [gcp/logging_filters.txt#GCP-IDN-001]
+  basis: verified_doc
+
+- id: GCP-IDN-002
+  title: Service account key used by an identity expected to be keyless
+  workstream: W3
+  platform: gcp
+  log_source: Cloud Audit Logs
+  scenarios: [B]
+  attack: [T1078.004, T1552.001]
+  severity: high
+  kind: anomaly
+  principal: automation
+  match: {source: [gcp_audit]}
+  requires: [unexpected_auth]
+  aggregate: {by: [identity_key, session_id], threshold: 1}
+  logic: authenticationInfo.serviceAccountKeyName present for an identity inventoried as federated.
+  key_fields: authenticationInfo.serviceAccountKeyName
+  expected_evidence: Key name and creation event.
+  false_positives: Inventory error.
+  escalation: Always investigate.
+  telemetry: [gcp_admin_activity]
+  queries: [gcp/logging_filters.txt#GCP-IDN-002]
+  basis: verified_doc
+
+- id: GCP-REC-001
+  title: Burst of permission-denied calls by an automation service account
+  workstream: W3
+  platform: gcp
+  log_source: Cloud Audit Logs (including Policy Denied)
+  scenarios: [B]
+  attack: [T1580]
+  severity: medium
+  kind: aggregate
+  principal: automation
+  match: {source: [gcp_audit], result: failure}
+  where:
+    - {field: error_code, in: [PERMISSION_DENIED, "7"]}
+  aggregate: {by: [identity_key, hour], threshold: 10}
+  logic: Ten or more denials an hour.
+  key_fields: protoPayload.status.code, methodName
+  expected_evidence: Denied methods and resources.
+  false_positives: Plans with missing read permissions.
+  escalation: Denials on IAM or Secret Manager.
+  telemetry: [gcp_admin_activity]
+  queries: [gcp/logging_filters.txt#GCP-REC-001]
+  basis: verified_doc
+
+# ---------------------------------------------------------------- W4 Alibaba Cloud
+- id: ALI-RAM-001
+  title: RAM AccessKey created or re-enabled
+  workstream: W4
+  platform: alibaba
+  log_source: ActionTrail (Ram)
+  scenarios: [F]
+  attack: [T1098.001]
+  severity: high
+  kind: sensitive
+  principal: any
+  match: {source: [actiontrail], service: [ram, ims], operations: [CreateAccessKey, UpdateAccessKey], result: success}
+  logic: Long-lived AccessKeys created or switched to Active.
+  key_fields: eventName, requestParameters.UserName, requestParameters.Status, userIdentity
+  expected_evidence: Key owner, actor, later use of the new key.
+  false_positives: Planned rotation.
+  escalation: Keys for automation users created outside runs.
+  telemetry: [actiontrail]
+  queries: [alibaba/sls_actiontrail.sql#ALI-RAM-001, alibaba/cli.sh#ALI-RAM-001]
+  basis: verified_doc
+
+- id: ALI-RAM-002
+  title: RAM policy attached or policy version changed by an automation identity
+  workstream: W4
+  platform: alibaba
+  log_source: ActionTrail (Ram)
+  scenarios: [E]
+  attack: [T1098.003]
+  severity: high
+  kind: sensitive
+  principal: automation
+  match: {source: [actiontrail], service: [ram], operations: [AttachPolicyToUser, AttachPolicyToRole, AttachPolicyToGroup, CreatePolicyVersion, SetDefaultPolicyVersion, CreatePolicy], result: success}
+  escalate:
+    - {when: {field: attributes.policy_name, regex: "^(AdministratorAccess|AliyunRAMFullAccess)$"}, severity: critical}
+  logic: Permission expansion by Terraform or CI identities.
+  key_fields: requestParameters.PolicyName, PolicyType, UserName or RoleName
+  expected_evidence: Policy and target.
+  false_positives: Approved runs.
+  escalation: AdministratorAccess or AliyunRAMFullAccess.
+  telemetry: [actiontrail]
+  queries: [alibaba/sls_actiontrail.sql#ALI-RAM-002]
+  basis: verified_doc
+
+- id: ALI-RAM-003
+  title: RAM role trust changed or new identity created
+  workstream: W4
+  platform: alibaba
+  log_source: ActionTrail (Ram)
+  scenarios: [E, F]
+  attack: [T1484.002, T1136.003]
+  severity: high
+  kind: sensitive
+  principal: any
+  match: {source: [actiontrail], service: [ram, ims], operations: [UpdateRole, CreateRole, CreateUser, CreateLoginProfile, UpdateLoginProfile], result: success}
+  logic: Trust policy updates or new identities that can be used for persistence.
+  key_fields: requestParameters.RoleName, NewAssumeRolePolicyDocument, UserName
+  expected_evidence: Trust policy diff, actor.
+  false_positives: Planned changes.
+  escalation: External accounts or wildcard principals in trust policies.
+  telemetry: [actiontrail]
+  queries: [alibaba/sls_actiontrail.sql#ALI-RAM-003]
+  basis: verified_doc
+
+- id: ALI-RAM-004
+  title: RAM OIDC or SAML provider changed
+  workstream: W4
+  platform: alibaba
+  log_source: ActionTrail (Ram)
+  scenarios: [F]
+  attack: [T1484.002]
+  severity: high
+  kind: sensitive
+  principal: any
+  match: {source: [actiontrail], service: [ims, ram], operation_regex: "^(Create|Update)(OIDC|SAML)Provider$|^AddClientIdToOIDCProvider$|^AddFingerprintToOIDCProvider$", result: success}
+  logic: New or changed federation trust.
+  key_fields: requestParameters.OIDCProviderName, IssuerUrl, ClientIds, Fingerprints
+  expected_evidence: Provider settings before and after.
+  false_positives: Planned onboarding.
+  escalation: Issuers outside inventory.
+  telemetry: [actiontrail]
+  queries: [alibaba/sls_actiontrail.sql#ALI-RAM-004]
+  basis: needs_live
+
+- id: ALI-STS-001
+  title: RAM role assumed with no run behind it
+  workstream: W4
+  platform: alibaba
+  log_source: ActionTrail (Sts)
+  scenarios: [A, B]
+  attack: [T1078.004]
+  severity: high
+  kind: routine
+  principal: automation_or_target
+  match: {source: [actiontrail], service: [sts], operations: [AssumeRole, AssumeRoleWithOIDC, AssumeRoleWithSAML], result: any}
+  logic: Assumption of an inventoried role with no run for that identity inside tolerance.
+  key_fields: requestParameters.RoleArn, RoleSessionName, userIdentity, sourceIpAddress
+  expected_evidence: Assumption, session activity, run index gap.
+  false_positives: Run history missing.
+  escalation: Follow-on RAM, ActionTrail or KMS changes.
+  telemetry: [actiontrail, run_history]
+  queries: [alibaba/sls_actiontrail.sql#ALI-STS-001]
+  basis: verified_doc
+
+- id: ALI-AK-001
+  title: Automation AccessKey used from an unexpected network or region
+  workstream: W4
+  platform: alibaba
+  log_source: ActionTrail
+  scenarios: [B]
+  attack: [T1078.004]
+  severity: high
+  kind: anomaly
+  principal: automation
+  match: {source: [actiontrail]}
+  requires: [unexpected_ip]
+  aggregate: {by: [identity_key, source_ip], threshold: 1}
+  logic: sourceIpAddress outside allowed_source_cidrs for an automation AccessKey.
+  key_fields: userIdentity.accessKeyId, sourceIpAddress, acsRegion
+  expected_evidence: IPs and operations.
+  false_positives: Runner egress change.
+  escalation: IOC overlap.
+  telemetry: [actiontrail]
+  queries: [alibaba/sls_actiontrail.sql#ALI-AK-001]
+  basis: verified_doc
+
+- id: ALI-LOG-001
+  title: ActionTrail or log delivery disabled
+  workstream: W4
+  platform: alibaba
+  log_source: ActionTrail (Actiontrail, Sls)
+  scenarios: [G]
+  attack: [T1562.008]
+  severity: critical
+  kind: sensitive
+  principal: any
+  match: {source: [actiontrail], service: [actiontrail, sls, log], operations: [DeleteTrail, StopLogging, UpdateTrail, DeleteLogStore, DeleteProject], result: success}
+  logic: Trails stopped or deleted, or log stores removed.
+  key_fields: 'eventName, serviceName (Actiontrail or SLS), requestParameters.Name (trails), requestParameters.project and logstore (SLS DeleteLogStore), requestParameters.project (DeleteProject)'
+  expected_evidence: Configuration before and after.
+  false_positives: Planned logging changes.
+  escalation: Always unless covered by change.
+  telemetry: [actiontrail]
+  queries: [alibaba/sls_actiontrail.sql#ALI-LOG-001]
+  basis: needs_live
+
+- id: ALI-ECS-001
+  title: ECS security group opened to the internet
+  workstream: W4
+  platform: alibaba
+  log_source: ActionTrail (Ecs)
+  scenarios: [C]
+  attack: [T1562.007]
+  severity: medium
+  kind: sensitive
+  principal: any
+  match: {source: [actiontrail], service: [ecs], operations: [AuthorizeSecurityGroup, ModifySecurityGroupRule], result: success}
+  where:
+    - {field: attributes.opens_world, truthy: true}
+  logic: SourceCidrIp 0.0.0.0/0 or Ipv6SourceCidrIp ::/0.
+  key_fields: 'requestParameters.Permissions.N.SourceCidrIp, PortRange and IpProtocol (current form) or the deprecated top-level SourceCidrIp, PortRange and IpProtocol; detection searches the whole request'
+  expected_evidence: Rule and actor.
+  false_positives: Public services in approved runs.
+  escalation: Management ports.
+  telemetry: [actiontrail]
+  queries: [alibaba/sls_actiontrail.sql#ALI-ECS-001]
+  basis: verified_doc
+
+- id: ALI-ECS-002
+  title: Cloud Assistant command or key pair pushed by an automation identity
+  workstream: W4
+  platform: alibaba
+  log_source: ActionTrail (Ecs)
+  scenarios: [F]
+  attack: [T1651, T1098.004]
+  severity: medium
+  kind: sensitive
+  principal: automation
+  match: {source: [actiontrail], service: [ecs], operations: [InvokeCommand, RunCommand, CreateCommand, ImportKeyPair, AttachKeyPair], result: success}
+  logic: Remote command execution or key material on ECS by Terraform or CI.
+  key_fields: 'requestParameters.InstanceId.N, CommandContent, KeyPairName'
+  expected_evidence: Command content and targets.
+  false_positives: Approved provisioning.
+  escalation: Commands on hosts with credentials.
+  telemetry: [actiontrail]
+  queries: [alibaba/sls_actiontrail.sql#ALI-ECS-002]
+  basis: verified_doc
+
+- id: ALI-OSS-001
+  title: OSS bucket ACL or policy changed
+  workstream: W4
+  platform: alibaba
+  log_source: ActionTrail (Oss)
+  scenarios: [C]
+  attack: [T1530]
+  severity: medium
+  kind: sensitive
+  principal: any
+  match: {source: [actiontrail], service: [oss], operations: [PutBucketAcl, PutBucketPolicy, DeleteBucketPolicy], result: success}
+  logic: Exposure changes on OSS buckets, including state buckets.
+  key_fields: requestParameters (bucket, acl, policy)
+  expected_evidence: Bucket and change.
+  false_positives: Approved runs.
+  escalation: State buckets or public-read ACLs.
+  telemetry: [actiontrail]
+  queries: [alibaba/sls_actiontrail.sql#ALI-OSS-001]
+  basis: needs_live
+
+- id: ALI-KMS-001
+  title: KMS secret read by an automation identity outside a run
+  workstream: W4
+  platform: alibaba
+  log_source: ActionTrail (Kms)
+  scenarios: [H]
+  attack: [T1555.006]
+  severity: high
+  kind: routine
+  principal: automation
+  match: {source: [actiontrail], service: [kms], operations: [GetSecretValue], result: any}
+  logic: Secret reads that no run explains.
+  key_fields: requestParameters.SecretName, userIdentity
+  expected_evidence: Secrets read, lineage.
+  false_positives: Missing run history.
+  escalation: Secrets never read in the baseline.
+  telemetry: [actiontrail, run_history]
+  queries: [alibaba/sls_actiontrail.sql#ALI-KMS-001]
+  basis: verified_doc
+
+- id: ALI-KMS-002
+  title: KMS key disabled or scheduled for deletion
+  workstream: W4
+  platform: alibaba
+  log_source: ActionTrail (Kms)
+  scenarios: [G, C]
+  attack: [T1485]
+  severity: high
+  kind: sensitive
+  principal: any
+  match: {source: [actiontrail], service: [kms], operations: [DisableKey, ScheduleKeyDeletion], result: success}
+  logic: Destructive key operations.
+  key_fields: requestParameters.KeyId, PendingWindowInDays
+  expected_evidence: Key and actor.
+  false_positives: Planned decommissioning.
+  escalation: Keys protecting state, secrets or logs.
+  telemetry: [actiontrail]
+  queries: [alibaba/sls_actiontrail.sql#ALI-KMS-002]
+  basis: verified_doc
+
+- id: ALI-REC-001
+  title: Burst of permission errors by an automation identity
+  workstream: W4
+  platform: alibaba
+  log_source: ActionTrail
+  scenarios: [B]
+  attack: [T1580]
+  severity: medium
+  kind: aggregate
+  principal: automation
+  match: {source: [actiontrail], result: failure}
+  where:
+    - {field: error_code, regex: "(?i)(NoPermission|Forbidden)"}
+  aggregate: {by: [identity_key, hour], threshold: 10}
+  logic: Ten or more permission errors an hour.
+  key_fields: errorCode, eventName
+  expected_evidence: Denied operations.
+  false_positives: Plans with missing permissions.
+  escalation: Denials on Ram, Sts or Kms.
+  telemetry: [actiontrail]
+  queries: [alibaba/sls_actiontrail.sql#ALI-REC-001]
+  basis: verified_doc
+
+# ---------------------------------------------------------------- W5 GitHub
+- id: GH-WF-001
+  title: Job with secrets ran from a branch that is not protected
+  workstream: W5
+  platform: github
+  log_source: GitHub audit log (workflows.prepared_workflow_job; API, stream or export only)
+  scenarios: [D]
+  attack: [T1195.002, T1552.001]
+  severity: high
+  kind: sensitive
+  principal: any
+  match: {source: [github_audit], operations: [workflows.prepared_workflow_job]}
+  where:
+    - {field: attributes.secrets_passed_count, gt: 0}
+    - {field: attributes.non_protected_ref, truthy: true}
+  logic: The job_workflow_ref points at a branch outside protected_branches and the job received secrets. This is the HashiCorp bot-account technique.
+  key_fields: job_workflow_ref, secrets_passed, environment_name, runner_name, is_hosted_runner, workflow_run_id, actor
+  expected_evidence: Job event, workflow file at that ref, run log, cloud federation events from the same repo and ref.
+  false_positives: Feature-branch CI that legitimately uses non-production secrets.
+  escalation: Production secrets, environment secrets or OIDC-capable jobs; actor is an automation account.
+  telemetry: [github_audit_stream_or_api]
+  queries: [github/cli.sh#GH-WF-001, splunk/hunts.spl#GH-WF-001]
+  basis: verified_doc
+
+- id: GH-WF-002
+  title: Workflow runs deleted
+  workstream: W5
+  platform: github
+  log_source: GitHub audit log
+  scenarios: [G, D]
+  attack: [T1070]
+  severity: high
+  kind: sensitive
+  principal: any
+  match: {source: [github_audit], operations: [workflows.delete_workflow_run]}
+  logic: Run deletion removes job logs. wfx-loot deleted its runs within about a minute.
+  key_fields: workflow_run_id, head_branch, head_sha, name, actor
+  expected_evidence: Deleted run metadata, matching created_workflow_run event.
+  false_positives: Housekeeping scripts.
+  escalation: Deletion shortly after creation, or by automation accounts.
+  telemetry: [github_audit_api]
+  queries: [github/cli.sh#GH-WF-002]
+  basis: verified_doc
+
+- id: GH-WF-003
+  title: Automation account started a workflow on a short-lived branch
+  workstream: W5
+  platform: github
+  log_source: GitHub audit log (workflows.created_workflow_run)
+  scenarios: [D]
+  attack: [T1195.002]
+  severity: high
+  kind: sensitive
+  principal: automation
+  match: {source: [github_audit], operations: [workflows.created_workflow_run]}
+  where:
+    - {field: attributes.non_protected_ref, truthy: true}
+  logic: Bot or machine accounts normally act on protected branches; runs on throwaway branches match the 5 Dec pattern.
+  key_fields: actor, head_branch, head_sha, name, event, workflow_run_id
+  expected_evidence: Branch, workflow file, run outcome.
+  false_positives: Dependency bots on update branches (dependabot/*, renovate/*), which can be excluded.
+  escalation: Branch names matching IOC patterns, or runs that obtained cloud tokens.
+  telemetry: [github_audit_api]
+  queries: [github/cli.sh#GH-WF-003]
+  basis: verified_doc
+
+- id: GH-WF-004
+  title: Workflow dispatched or re-run by an unexpected actor
+  workstream: W5
+  platform: github
+  log_source: GitHub audit log
+  scenarios: [D]
+  attack: [T1195.002]
+  severity: medium
+  kind: anomaly
+  principal: any
+  match: {source: [github_audit], operations: [workflows.created_workflow_run, workflows.rerun_workflow_run]}
+  where:
+    - {field: attributes.event, in: [workflow_dispatch, repository_dispatch]}
+  requires: [unexpected_caller]
+  logic: Manual or API dispatch by actors outside allowed_dispatchers.
+  key_fields: actor, event, name, head_branch
+  expected_evidence: Dispatch and inputs (from the run).
+  false_positives: Engineers testing deployments.
+  escalation: Dispatch of deployment workflows.
+  telemetry: [github_audit_api]
+  queries: [github/cli.sh#GH-WF-004]
+  basis: verified_doc
+
+- id: GH-WF-005
+  title: Privileged job ran on an unexpected runner
+  workstream: W5
+  platform: github
+  log_source: GitHub audit log (workflows.prepared_workflow_job)
+  scenarios: [D]
+  attack: [T1195.002]
+  severity: medium
+  kind: anomaly
+  principal: any
+  match: {source: [github_audit], operations: [workflows.prepared_workflow_job]}
+  requires: [unexpected_runner]
+  logic: Runner group, hosted status or labels outside the repository's allowed set.
+  key_fields: runner_group_name, runner_name, is_hosted_runner, runner_labels
+  expected_evidence: Job and runner.
+  false_positives: Runner pool changes.
+  escalation: Jobs with secrets on untrusted runners.
+  telemetry: [github_audit_api]
+  queries: [github/cli.sh#GH-WF-005]
+  basis: verified_doc
+
+- id: GH-SEC-001
+  title: Actions secrets or variables created, changed or removed
+  workstream: W5
+  platform: github
+  log_source: GitHub audit log
+  scenarios: [F, H]
+  attack: [T1098.001]
+  severity: medium
+  kind: sensitive
+  principal: any
+  match:
+    source: [github_audit]
+    operations: [org.create_actions_secret, org.update_actions_secret, org.remove_actions_secret, repo.create_actions_secret, repo.update_actions_secret, repo.remove_actions_secret, environment.create_actions_secret, environment.update_actions_secret, environment.remove_actions_secret]
+  logic: Secret lifecycle changes during the window.
+  key_fields: action, actor, repo, key (secret name)
+  expected_evidence: Secret name, scope, actor.
+  false_positives: Containment rotation.
+  escalation: Changes by automation accounts or to cloud credentials.
+  telemetry: [github_audit_api]
+  queries: [github/cli.sh#GH-SEC-001]
+  basis: verified_doc
+
+- id: GH-ENV-001
+  title: Deployment environment protection removed or changed
+  workstream: W5
+  platform: github
+  log_source: GitHub audit log
+  scenarios: [G, D]
+  attack: [T1562.001]
+  severity: high
+  kind: sensitive
+  principal: any
+  match: {source: [github_audit], operations: [environment.remove_protection_rule, environment.update_protection_rule, environment.delete]}
+  logic: Reviewers or branch policies removed from deployment environments.
+  key_fields: action, repo, actor
+  expected_evidence: Environment and rule.
+  false_positives: Planned reconfiguration.
+  escalation: Production environments.
+  telemetry: [github_audit_api]
+  queries: [github/cli.sh#GH-ENV-001]
+  basis: verified_doc
+
+- id: GH-BP-001
+  title: Branch protection or ruleset weakened or bypassed
+  workstream: W5
+  platform: github
+  log_source: GitHub audit log
+  scenarios: [G, D]
+  attack: [T1562.001]
+  severity: high
+  kind: sensitive
+  principal: any
+  match:
+    source: [github_audit]
+    operations: [protected_branch.destroy, protected_branch.policy_override, protected_branch.update_admin_enforced, protected_branch.update_allow_force_pushes_enforcement_level, protected_branch.update_pull_request_reviews_enforcement_level, protected_branch.update_required_status_checks_enforcement_level, protected_branch.update_required_approving_review_count, repository_ruleset.destroy, repository_ruleset.update]
+  logic: Protections removed, loosened or overridden on default and release branches.
+  key_fields: 'action, repo, name (the branch, on protected_branch events), branch (policy_override only), ruleset_name and ruleset_conditions (repository_ruleset events), actor'
+  expected_evidence: Rule change, pushes made while loosened.
+  false_positives: Planned admin work.
+  escalation: policy_override events or destroy on default branches.
+  telemetry: [github_audit_api]
+  queries: [github/cli.sh#GH-BP-001]
+  basis: verified_doc
+
+- id: GH-RUN-001
+  title: Self-hosted runner registered or runner group changed
+  workstream: W5
+  platform: github
+  log_source: GitHub audit log
+  scenarios: [D]
+  attack: [T1195.002]
+  severity: medium
+  kind: sensitive
+  principal: any
+  match:
+    source: [github_audit]
+    operations: [org.register_self_hosted_runner, repo.register_self_hosted_runner, org.configure_self_hosted_jit_runner, repo.configure_self_hosted_jit_runner, org.runner_group_created, org.runner_group_updated, org.runner_group_runners_added, org.runner_group_visiblity_updated]
+  logic: New runners can capture secrets and tokens from jobs routed to them.
+  key_fields: 'action, actor, org, repo, runner_group_id (runner_group events)'
+  expected_evidence: Runner host, group, repositories routed to it.
+  false_positives: Planned runner scaling (JIT runners register often).
+  escalation: Runners outside known networks or groups visible to all repositories.
+  telemetry: [github_audit_api]
+  queries: [github/cli.sh#GH-RUN-001]
+  basis: needs_live
+
+- id: GH-ACT-001
+  title: Actions security settings or log retention changed
+  workstream: W5
+  platform: github
+  log_source: GitHub audit log
+  scenarios: [G]
+  attack: [T1562.001]
+  severity: medium
+  kind: sensitive
+  principal: any
+  match:
+    source: [github_audit]
+    operations: [org.update_actions_settings, repo.update_actions_settings, org.set_default_workflow_permissions, repo.set_default_workflow_permissions, org.set_workflow_permission_can_approve_pr, repo.set_workflow_permission_can_approve_pr, org.set_fork_pr_workflows_policy, repo.set_fork_pr_workflows_policy, org.set_actions_fork_pr_approvals_policy, repo.set_actions_fork_pr_approvals_policy, org.required_workflow_delete, org.set_actions_retention_limit, repo.set_actions_retention_limit]
+  logic: Allowed-actions policy, default token permissions, fork controls, required workflows or log retention changed.
+  key_fields: action, actor, repo
+  expected_evidence: Setting before and after.
+  false_positives: Planned hardening (often during this incident).
+  escalation: Write-all default permissions, removed required workflows, shortened retention.
+  telemetry: [github_audit_api]
+  queries: [github/cli.sh#GH-ACT-001]
+  basis: verified_doc
+
+- id: GH-APP-001
+  title: GitHub App installed, permissions accepted or repositories added
+  workstream: W5
+  platform: github
+  log_source: GitHub audit log
+  scenarios: [F, E]
+  attack: [T1199, T1098.001]
+  severity: medium
+  kind: sensitive
+  principal: any
+  match:
+    source: [github_audit]
+    operations: [integration_installation.create, integration_installation.version_updated, integration_installation.repositories_added, integration_installation.unsuspend, integration.create, integration.transfer, integration.manager_added]
+  logic: Third-party or internal app access widened.
+  key_fields: 'action, integration, repositories_added, events_added and events_removed (version_updated)'
+  expected_evidence: App, permissions, repositories.
+  false_positives: Planned app onboarding.
+  escalation: Apps with contents write or administration permissions.
+  telemetry: [github_audit_api]
+  queries: [github/cli.sh#GH-APP-001]
+  basis: verified_doc
+
+- id: GH-TOK-001
+  title: Fine-grained token access granted or token policy relaxed
+  workstream: W5
+  platform: github
+  log_source: GitHub audit log
+  scenarios: [F]
+  attack: [T1098.001]
+  severity: medium
+  kind: sensitive
+  principal: any
+  match:
+    source: [github_audit]
+    operations: [personal_access_token.access_granted, personal_access_token.request_created, personal_access_token.auto_approve_grant_requests_enabled, personal_access_token.access_restriction_disabled, personal_access_token.expiration_limit_unset, auto_approve_personal_access_token_requests.enable]
+  logic: New token access to the organization, or looser token controls.
+  key_fields: 'action, actor, token_id'
+  expected_evidence: Token owner and repositories.
+  false_positives: Approved requests.
+  escalation: Tokens for automation accounts or with write scopes.
+  telemetry: [github_audit_api]
+  queries: [github/cli.sh#GH-TOK-001]
+  basis: verified_doc
+
+- id: GH-KEY-001
+  title: Deploy key or SSH key added or updated
+  workstream: W5
+  platform: github
+  log_source: GitHub audit log
+  scenarios: [F]
+  attack: [T1098.004]
+  severity: medium
+  kind: sensitive
+  principal: any
+  match: {source: [github_audit], operations: [public_key.create, public_key.update]}
+  logic: Key-based write access that bypasses token controls.
+  key_fields: action, repo, actor, fingerprint
+  expected_evidence: Key fingerprint and read or write flag.
+  false_positives: Approved deploy keys.
+  escalation: Write-enabled deploy keys.
+  telemetry: [github_audit_api]
+  queries: [github/cli.sh#GH-KEY-001]
+  basis: verified_doc
+
+- id: GH-OAUTH-001
+  title: OAuth app restrictions relaxed or app approved
+  workstream: W5
+  platform: github
+  log_source: GitHub audit log
+  scenarios: [F]
+  attack: [T1199]
+  severity: medium
+  kind: sensitive
+  principal: any
+  match: {source: [github_audit], operations: [org.disable_oauth_app_restrictions, org.oauth_app_access_approved]}
+  logic: Wider OAuth app access to the organization.
+  key_fields: 'action, oauth_application_name, actor'
+  expected_evidence: App and approver.
+  false_positives: Planned approvals.
+  escalation: Disabled restrictions.
+  telemetry: [github_audit_api]
+  queries: [github/cli.sh#GH-OAUTH-001]
+  basis: verified_doc
+
+- id: GH-REPO-001
+  title: Repository visibility changed, transferred or downloaded as archive
+  workstream: W5
+  platform: github
+  log_source: GitHub audit log
+  scenarios: [C]
+  attack: [T1213.003, T1567]
+  severity: medium
+  kind: sensitive
+  principal: any
+  match: {source: [github_audit], operations: [repo.access, repo.transfer, repo.transfer_outgoing, repo.download_zip]}
+  logic: Ways to move source and IaC out of the organization.
+  key_fields: action, repo, visibility, actor
+  expected_evidence: Repository and actor.
+  false_positives: Planned open-sourcing.
+  escalation: Infrastructure repositories.
+  telemetry: [github_audit_api]
+  queries: [github/cli.sh#GH-REPO-001]
+  basis: verified_doc
+
+- id: GH-GIT-001
+  title: Clone or fetch burst by one actor or token
+  workstream: W5
+  platform: github
+  log_source: GitHub audit log, Git events (7-day retention unless streamed)
+  scenarios: [C]
+  attack: [T1213.003]
+  severity: medium
+  kind: aggregate
+  principal: any
+  match: {source: [github_audit], operations: [git.clone, git.fetch]}
+  aggregate: {by: [principal_id, hour], threshold: 50}
+  logic: Mass repository collection.
+  key_fields: actor, repo, hashed_token, actor_ip
+  expected_evidence: Repositories cloned, token.
+  false_positives: CI caches, mirrors.
+  escalation: Integration tokens outside run windows.
+  telemetry: [github_git_events]
+  queries: [github/cli.sh#GH-GIT-001]
+  basis: needs_live
+
+- id: GH-INT-001
+  title: HCP Terraform VCS integration acting outside runs or writing
+  workstream: W5
+  platform: github
+  log_source: GitHub audit log
+  scenarios: [A, D]
+  attack: [T1199, T1550.001]
+  severity: high
+  kind: sensitive
+  principal: any
+  match: {source: [github_audit]}
+  where:
+    - {field: attributes.is_hcp_terraform_integration, truthy: true}
+  logic: Actions by the HCP Terraform OAuth app or GitHub App (configured in github.hcp_terraform_integration_actors) that are writes, or any activity during the suspension.
+  key_fields: actor, programmatic_access_type, action, repo
+  expected_evidence: Action list for the integration, run windows.
+  false_positives: Commit status and webhook updates are normal during runs.
+  escalation: Content writes, branch creation, or activity while HCP Terraform was suspended.
+  telemetry: [github_audit_api]
+  queries: [github/cli.sh#GH-INT-001]
+  basis: needs_live
+
+- id: GH-ORG-001
+  title: Organization member role elevated
+  workstream: W5
+  platform: github
+  log_source: GitHub audit log
+  scenarios: [E]
+  attack: [T1098]
+  severity: medium
+  kind: sensitive
+  principal: any
+  match: {source: [github_audit], operations: [org.update_member]}
+  logic: Member promoted to owner.
+  key_fields: action, user, permission
+  expected_evidence: Target user and actor.
+  false_positives: Planned admin changes.
+  escalation: Promotions of machine users.
+  telemetry: [github_audit_api]
+  queries: [github/cli.sh#GH-ORG-001]
+  basis: verified_doc
+
+# ---------------------------------------------------------------- W6 CI/CD and HCP Terraform
+- id: TFC-RUN-001
+  title: HCP Terraform run created by an unexpected source or creator
+  workstream: W6
+  platform: hcp_terraform
+  log_source: HCP Terraform runs API
+  scenarios: [C, D]
+  attack: [T1199]
+  severity: medium
+  kind: correlation
+  principal: any
+  logic: Run source (tfe-vcs, tfe-api, tfe-ui, terraform CLI) or creator outside the workspace baseline (expected_run_sources, expected_run_creators).
+  key_fields: attributes.source, relationships.created-by, message, status-timestamps
+  expected_evidence: Run, creator, plan and apply timestamps.
+  false_positives: Engineers using CLI-driven runs.
+  escalation: Applies created through tokens during the window.
+  telemetry: [hcp_terraform_runs]
+  queries: [hcp_terraform/api.sh#TFC-RUN-001]
+  basis: verified_doc
+
+- id: TFC-RUN-002
+  title: HCP Terraform run activity after suspension began
+  workstream: W6
+  platform: hcp_terraform
+  log_source: HCP Terraform runs API (after restoration)
+  scenarios: [A]
+  attack: [T1199]
+  severity: critical
+  kind: correlation
+  principal: any
+  logic: Any run whose created-at or status timestamps fall inside the suspension window.
+  key_fields: created-at, status-timestamps
+  expected_evidence: Run record and creator.
+  false_positives: HashiCorp-initiated maintenance, if disclosed.
+  escalation: Always raise with HashiCorp.
+  telemetry: [hcp_terraform_runs]
+  queries: [hcp_terraform/api.sh#TFC-RUN-002]
+  basis: verified_doc
+
+- id: TFC-VAR-001
+  title: Workspace variable created, changed or deleted
+  workstream: W6
+  platform: hcp_terraform
+  log_source: HCP Terraform audit trail (Standard and Premium editions)
+  scenarios: [E, F]
+  attack: [T1098.001]
+  severity: high
+  kind: sensitive
+  principal: any
+  match: {source: [hcp_terraform_audit], operation_regex: "^var\\.(create|update|destroy)$"}
+  logic: 'Variable changes outside an approved change can swap credentials or inject values. The audit trail has no variable-set event, so variable sets are compared through the API inventory instead.'
+  key_fields: resource.type, resource.action, resource.id, auth.accessor_id, auth.type
+  expected_evidence: Variable key (from inventory), actor, time.
+  false_positives: Containment rotation.
+  escalation: Changes to *_RUN_ROLE_ARN, *_PROVIDER_AUTH or credential variables.
+  telemetry: [hcp_terraform_audit]
+  queries: [hcp_terraform/api.sh#TFC-VAR-001]
+  basis: verified_doc
+
+- id: TFC-TOK-001
+  title: HCP Terraform API token created
+  workstream: W6
+  platform: hcp_terraform
+  log_source: HCP Terraform audit trail
+  scenarios: [F]
+  attack: [T1098.001]
+  severity: high
+  kind: sensitive
+  principal: any
+  match: {source: [hcp_terraform_audit], operation_regex: "^authentication_token\\.create$"}
+  logic: 'authentication_token.create is the documented token-creation event. Agent tokens have no documented create event, so agent pools are reviewed through the API inventory.'
+  key_fields: resource.type, resource.id, auth.accessor_id, auth.description
+  expected_evidence: Token owner and scope.
+  false_positives: Containment rotation.
+  escalation: Organization or owners-team tokens.
+  telemetry: [hcp_terraform_audit]
+  queries: [hcp_terraform/api.sh#TFC-TOK-001]
+  basis: needs_live
+
+- id: TFC-VCS-001
+  title: VCS connection, run task or notification destination changed
+  workstream: W6
+  platform: hcp_terraform
+  log_source: HCP Terraform audit trail
+  scenarios: [F, H]
+  attack: [T1199, T1567]
+  severity: high
+  kind: sensitive
+  principal: any
+  match: {source: [hcp_terraform_audit], operation_regex: "^(oauth_client\\.(create|update|destroy)|vcs_repo\\.create|notification_configuration\\.(create|update)|workspace_task\\.(create|update|destroy))$"}
+  logic: New code sources, external hooks or outbound destinations attached to workspaces.
+  key_fields: resource.type, resource.action, resource.meta
+  expected_evidence: Destination URLs, run task endpoints.
+  false_positives: Planned integrations.
+  escalation: Destinations outside approved domains.
+  telemetry: [hcp_terraform_audit]
+  queries: [hcp_terraform/api.sh#TFC-VCS-001]
+  basis: verified_doc
+
+- id: TFC-STATE-001
+  title: State version created outside a run
+  workstream: W6
+  platform: hcp_terraform
+  log_source: HCP Terraform state versions API
+  scenarios: [H, C]
+  attack: [T1565.001]
+  severity: high
+  kind: sensitive
+  principal: any
+  match: {source: [hcp_terraform_state], operations: [state_version.create]}
+  where:
+    - {field: attributes.has_run, equals: false}
+  logic: State pushed directly (terraform state push or API) rather than by a run.
+  key_fields: state version created-at, serial, relationships.run, created-by
+  expected_evidence: Version, serial jump, creator.
+  false_positives: Planned state migrations.
+  escalation: Serial jumps or resources removed from state.
+  telemetry: [hcp_terraform_state_versions]
+  queries: [hcp_terraform/api.sh#TFC-STATE-001]
+  basis: verified_doc
+
+- id: TFC-REG-001
+  title: Private registry module or provider changed, published or deleted
+  workstream: W6
+  platform: hcp_terraform
+  log_source: HCP Terraform audit trail
+  scenarios: [I]
+  attack: [T1195.001]
+  severity: medium
+  kind: sensitive
+  principal: any
+  match: {source: [hcp_terraform_audit], operation_regex: "^(registry_module\\.(update|destroy)|registry_provider(_version|_platform)?\\.(create|destroy))$"}
+  logic: New code in the private registry during the window.
+  key_fields: resource.type, resource.id, auth.accessor_id
+  expected_evidence: Module or provider version and publisher.
+  false_positives: Normal module releases.
+  escalation: Versions without a matching tag in the source repository.
+  telemetry: [hcp_terraform_audit]
+  queries: [hcp_terraform/api.sh#TFC-REG-001]
+  basis: needs_live
+
+- id: TFC-AUTH-001
+  title: Impersonated action in the HCP Terraform organization
+  workstream: W6
+  platform: hcp_terraform
+  log_source: HCP Terraform audit trail
+  scenarios: [B]
+  attack: [T1078.004]
+  severity: medium
+  kind: sensitive
+  principal: any
+  match: {source: [hcp_terraform_audit]}
+  where:
+    - {field: attributes.impersonated, truthy: true}
+  logic: auth.impersonator_id present, which is how vendor staff act inside an organization.
+  key_fields: auth.impersonator_id, auth.accessor_id, resource
+  expected_evidence: Action and impersonator.
+  false_positives: Support sessions you requested.
+  escalation: Impersonation you did not request; raise with HashiCorp.
+  telemetry: [hcp_terraform_audit]
+  queries: [hcp_terraform/api.sh#TFC-AUTH-001]
+  basis: verified_doc
+
+- id: CI-PIPE-001
+  title: Privileged pipeline run from an unapproved branch
+  workstream: W6
+  platform: ci
+  log_source: Azure DevOps, GitLab, Jenkins and GitHub Actions run history
+  scenarios: [D]
+  attack: [T1195.002]
+  severity: high
+  kind: correlation
+  principal: any
+  logic: A run for a pipeline mapped to a privileged identity started from a branch outside protected_branches and the identity then made cloud calls inside the run window.
+  key_fields: run id, branch, commit, pipeline, service connection or identity, start and end
+  expected_evidence: Run record, cloud calls attributed to that run.
+  false_positives: Pre-production deployments from feature branches.
+  escalation: Production identities.
+  telemetry: [run_history]
+  queries: [github/cli.sh#CI-PIPE-001]
+  basis: verified_doc
+
+- id: CI-PIPE-002
+  title: Run executed a workflow definition that is not on the default branch
+  workstream: W6
+  platform: github
+  log_source: GitHub Actions runs plus repository scan
+  scenarios: [D]
+  attack: [T1195.002]
+  severity: high
+  kind: correlation
+  principal: any
+  logic: The run's workflow path is absent from the default-branch workflow list produced by scan-repo.
+  key_fields: workflow path, head_branch, head_sha, actor
+  expected_evidence: Workflow file at head_sha, run log, cloud activity in the run window.
+  false_positives: New workflows under review in pull requests without secrets.
+  escalation: Runs that received secrets or OIDC tokens.
+  telemetry: [run_history, repo_scan]
+  queries: [github/cli.sh#CI-PIPE-002]
+  basis: verified_doc
+
+- id: CI-SUP-001
+  title: HashiCorp action or provider dependency not pinned
+  workstream: W6
+  platform: github
+  log_source: Repository scan (workflows and .terraform.lock.hcl)
+  scenarios: [I]
+  attack: [T1195.001]
+  severity: medium
+  kind: scanner
+  principal: any
+  logic: uses hashicorp/* by tag instead of full commit SHA, root modules without a committed lock file, or providers from outside the public registry.
+  key_fields: workflow uses lines, lock file provider entries and hashes
+  expected_evidence: File, line, reference.
+  false_positives: Internal mirrors with their own verification.
+  escalation: Pipelines that hold cloud credentials.
+  telemetry: [repo_scan]
+  queries: [github/cli.sh#CI-SUP-001]
+  basis: verified_doc
+
+- id: CI-SUP-002
+  title: Terraform or provider versions changed during the window
+  workstream: W6
+  platform: github
+  log_source: Repository scan (git history of lock files and workflow files)
+  scenarios: [I]
+  attack: [T1195.001]
+  severity: medium
+  kind: scanner
+  principal: any
+  logic: Commits inside the window that change .terraform.lock.hcl hashes, required_version, or setup-terraform versions.
+  key_fields: commit, author, file, old and new versions
+  expected_evidence: Diff and pipeline runs that used it.
+  false_positives: Planned upgrades (HashiCorp asked customers to pause them).
+  escalation: Versions released after 5 Dec.
+  telemetry: [repo_scan]
+  queries: [github/cli.sh#CI-SUP-002]
+  basis: verified_doc
+
+- id: CI-SUP-003
+  title: Risky workflow trigger combined with cloud credentials
+  workstream: W6
+  platform: github
+  log_source: Repository scan (workflows)
+  scenarios: [D]
+  attack: [T1195.002]
+  severity: medium
+  kind: scanner
+  principal: any
+  logic: pull_request_target or workflow_run triggers in workflows that request id-token write or use secrets, or secrets inherit to reusable workflows.
+  key_fields: on triggers, permissions, secrets usage
+  expected_evidence: Workflow file and line.
+  false_positives: Workflows that never check out untrusted code.
+  escalation: Production deployment workflows.
+  telemetry: [repo_scan]
+  queries: [github/cli.sh#CI-SUP-003]
+  basis: verified_doc
+
+# ---------------------------------------------------------------- W7 Privileged non-human identities
+- id: NHI-001
+  title: Static credential stored in HCP Terraform
+  workstream: W7
+  platform: hcp_terraform
+  log_source: HCP Terraform workspace variables and variable sets (inventory)
+  scenarios: [H]
+  attack: [T1552.001]
+  severity: high
+  kind: inventory
+  principal: any
+  logic: Credential-like variable keys (AWS_SECRET_ACCESS_KEY, ARM_CLIENT_SECRET, GOOGLE_CREDENTIALS, ALICLOUD_SECRET_KEY, VAULT_TOKEN, TFE_TOKEN, GITHUB_TOKEN, private keys, passwords) in the breached service. Marked unverified exposure until HashiCorp confirms scope.
+  key_fields: workspace, variable key, category, sensitive flag (values never collected)
+  expected_evidence: Inventory row per variable, owning identity.
+  false_positives: Placeholder variables with no live value.
+  escalation: Non-sensitive credential variables (value visible to readers) or tier-0 identities.
+  telemetry: [hcp_terraform_inventory]
+  queries: [hcp_terraform/api.sh#NHI-001]
+  basis: verified_doc
+
+- id: NHI-002
+  title: Secrets present in Terraform state
+  workstream: W7
+  platform: hcp_terraform
+  log_source: Terraform state files (scan-state, values never printed)
+  scenarios: [H]
+  attack: [T1552.001]
+  severity: high
+  kind: inventory
+  principal: any
+  logic: Resource types and sensitive attributes that place secrets in state (access keys, generated passwords, private keys, SP passwords, service-account keys).
+  key_fields: resource address, type, attribute path
+  expected_evidence: Scan output per workspace.
+  false_positives: Resources since replaced; values already rotated.
+  escalation: Secrets for identities that can change infrastructure.
+  telemetry: [state_scan]
+  queries: []
+  basis: verified_doc
+
+- id: NHI-003
+  title: Dynamic-credential trust broader than one organization or workspace
+  workstream: W7
+  platform: aws
+  log_source: IAM role trust policies (review-trust)
+  scenarios: [B, E]
+  attack: [T1484.002]
+  severity: high
+  kind: inventory
+  principal: any
+  logic: Trust on app.terraform.io or token.actions.githubusercontent.com without an aud condition, without a sub condition, or with a sub wildcard wider than one organization's project and workspace (or one repository).
+  key_fields: Condition StringEquals/StringLike on <issuer>:aud and <issuer>:sub
+  expected_evidence: Role, condition block, finding text.
+  false_positives: Deliberate organization-wide roles with low privilege.
+  escalation: Wide trust on privileged roles.
+  telemetry: [iam_inventory]
+  queries: [aws/cli.sh#NHI-003]
+  basis: verified_doc
+
+- id: NHI-004
+  title: Dormant automation identity active again
+  workstream: W7
+  platform: any
+  log_source: All cloud audit sources, baseline period versus window
+  scenarios: [B]
+  attack: [T1078.004]
+  severity: medium
+  kind: correlation
+  principal: automation
+  logic: No events in the baseline period, events inside the window.
+  key_fields: identity, first seen in window
+  expected_evidence: Baseline coverage proof, first activity.
+  false_positives: Seasonal jobs; baseline logs not loaded.
+  escalation: Privileged first actions.
+  telemetry: [baseline_period_logs]
+  queries: []
+  basis: verified_doc
+
+- id: NHI-005
+  title: Automation identity used through more than one authentication path
+  workstream: W7
+  platform: any
+  log_source: All cloud audit sources
+  scenarios: [B]
+  attack: [T1078.004]
+  severity: medium
+  kind: correlation
+  principal: automation
+  logic: Two or more distinct auth mechanisms or federation issuers for one identity in the window.
+  key_fields: auth mechanism, issuer, session keys
+  expected_evidence: Sessions per mechanism.
+  false_positives: Migration from keys to federation.
+  escalation: A static path appearing after 5 Dec.
+  telemetry: [cloud_audit]
+  queries: []
+  basis: verified_doc
+
+# ---------------------------------------------------------------- Cross-cloud, scenarios and IOCs
+- id: XC-A-001
+  title: Automation identity activity with no run behind it (session summary)
+  workstream: X
+  platform: any
+  log_source: All cloud audit sources plus run history
+  scenarios: [A]
+  attack: [T1078.004]
+  severity: high
+  kind: correlation
+  principal: automation
+  logic: Groups every unattributed call per identity and session, so one finding lists what the session did.
+  key_fields: identity, session key, first and last call, operations
+  expected_evidence: Session timeline and run index gap.
+  false_positives: Run history incomplete (reported as a telemetry gap instead).
+  escalation: Sessions with write, IAM, logging or secret operations.
+  telemetry: [cloud_audit, run_history]
+  queries: []
+  basis: verified_doc
+
+- id: XC-D-001
+  title: Unprotected-branch run obtained cloud credentials and used them
+  workstream: X
+  platform: any
+  log_source: GitHub runs or audit log plus cloud audit logs
+  scenarios: [D]
+  attack: [T1195.002, T1550.001]
+  severity: critical
+  kind: correlation
+  principal: any
+  logic: A federation event whose subject names a repository and non-protected ref, inside that run's window, followed by API calls on the issued session.
+  key_fields: sub claim (repo and ref), workflow_run_id, session key, API calls
+  expected_evidence: Run, token exchange, session calls.
+  false_positives: Feature-branch deployments to sandboxes, if inventoried.
+  escalation: Any production identity.
+  telemetry: [run_history, cloud_audit]
+  queries: []
+  basis: verified_doc
+
+- id: XC-J-001
+  title: Same automation lineage suspicious in two or more clouds
+  workstream: X
+  platform: any
+  log_source: Findings from all providers
+  scenarios: [J]
+  attack: [T1078.004]
+  severity: high
+  kind: correlation
+  principal: any
+  logic: Suspicious findings in at least two providers within the window (default 6 h) that share a lineage (HCP Terraform organization or workspace, GitHub repository, or inventory lineage).
+  key_fields: lineage, provider, finding IDs
+  expected_evidence: The linked findings and their shared lineage, not time alone.
+  false_positives: Shared lineage across many identities (broad variable sets).
+  escalation: Always review as one incident thread.
+  telemetry: [cloud_audit]
+  queries: []
+  basis: verified_doc
+
+- id: XC-J-002
+  title: Same source IP behind suspicious activity in two or more clouds
+  workstream: X
+  platform: any
+  log_source: Findings from all providers
+  scenarios: [J]
+  attack: [T1078.004]
+  severity: medium
+  kind: correlation
+  principal: any
+  logic: One source IP shared by suspicious findings in two or more providers. Weaker than lineage.
+  key_fields: source IP, providers, finding IDs
+  expected_evidence: Findings and IP ownership.
+  false_positives: Shared NAT gateways and VPN egress.
+  escalation: IOC overlap.
+  telemetry: [cloud_audit]
+  queries: []
+  basis: verified_doc
+
+- id: IOC-001
+  title: HashiCorp-published HCSEC-2026-64 indicator observed
+  workstream: X
+  platform: any
+  log_source: Cloud audit source IPs; DNS, proxy and CI logs through the SIEM queries
+  scenarios: [A, B, D]
+  attack: [T1071]
+  severity: critical
+  kind: ioc
+  principal: any
+  logic: Exact match on the official IPs; domains are hunted in DNS and proxy logs with the provided queries.
+  key_fields: source IP, domain, user agent
+  expected_evidence: Matching events.
+  false_positives: Low; shared hosting can recycle IPs after the incident.
+  escalation: Always.
+  telemetry: [cloud_audit, dns_proxy]
+  queries: [splunk/hunts.spl#IOC-001, azure/sentinel.kql#IOC-001, aws/athena_cloudtrail.sql#IOC-001]
+  basis: verified_doc
+
+- id: IOC-002
+  title: Third-party HCSEC-2026-64 or wfx-loot indicator observed
+  workstream: X
+  platform: any
+  log_source: Cloud audit, GitHub audit and repository data
+  scenarios: [A, B, D]
+  attack: [T1071, T1195.002]
+  severity: high
+  kind: ioc
+  principal: any
+  logic: Matches on Aikido-published IPs, accounts, branch patterns and the wfx-loot branch, title or file hash. The curl/8.18.0 user agent alone is weak and only raises confidence on other matches.
+  key_fields: source IP, actor, head_branch, user agent
+  expected_evidence: Matching events.
+  false_positives: Branch-name collisions; the user agent is common.
+  escalation: Account or branch matches inside enterprise organizations.
+  telemetry: [cloud_audit, github_audit_api]
+  queries: [github/cli.sh#IOC-002, splunk/hunts.spl#IOC-002]
+  basis: verified_doc
+
+# ---------------------------------------------------------------- Telemetry gaps (reported, not detected)
+- id: GAP-001
+  title: In-scope account, subscription, project or region with no audit events
+  workstream: X
+  platform: any
+  log_source: Collection manifest versus configured scope
+  scenarios: []
+  attack: []
+  severity: medium
+  kind: gap
+  principal: any
+  logic: Scope listed in managed_scopes with zero events in the window.
+  key_fields: scope, source
+  expected_evidence: Collection log entries.
+  false_positives: Genuinely idle scopes.
+  escalation: Production scopes.
+  telemetry: []
+  queries: []
+  basis: verified_doc
+
+- id: GAP-002
+  title: Run history missing for an automation identity
+  workstream: X
+  platform: any
+  log_source: Run index versus identity inventory
+  scenarios: [A]
+  attack: []
+  severity: high
+  kind: gap
+  principal: any
+  logic: Scenario A cannot be evaluated for identities whose run sources have no collected history.
+  key_fields: identity, run source
+  expected_evidence: Run index coverage table.
+  false_positives: None.
+  escalation: Tier-0 identities.
+  telemetry: [run_history]
+  queries: []
+  basis: verified_doc
+
+- id: GAP-003
+  title: Data-plane audit logs absent for secrets or state
+  workstream: X
+  platform: any
+  log_source: Collected sources versus rules that need them
+  scenarios: [H]
+  attack: []
+  severity: medium
+  kind: gap
+  principal: any
+  logic: No S3 data events, GCP Data Access logs, Key Vault diagnostics or OSS access logs for configured state and secret stores.
+  key_fields: source, store
+  expected_evidence: Absence of the event class in the collection manifest.
+  false_positives: None.
+  escalation: State stores for tier-0 workspaces.
+  telemetry: []
+  queries: []
+  basis: verified_doc
+
+- id: GAP-004
+  title: Collector errors, permission failures or truncated pages
+  workstream: X
+  platform: any
+  log_source: Collection log
+  scenarios: []
+  attack: []
+  severity: medium
+  kind: gap
+  principal: any
+  logic: Any API error, permission denial, rate-limit exhaustion or result cap recorded during collection.
+  key_fields: collector, call, status, message
+  expected_evidence: Collection log lines.
+  false_positives: None.
+  escalation: Errors on sources that negative findings depend on.
+  telemetry: []
+  queries: []
+  basis: verified_doc
+
+- id: GAP-005
+  title: Mainland-China region data not processed out of region
+  workstream: X
+  platform: alibaba
+  log_source: Residency guard
+  scenarios: []
+  attack: []
+  severity: info
+  kind: gap
+  principal: any
+  logic: Events from mainland-China regions were skipped because the run location is not cn-mainland; run the toolkit in region for them.
+  key_fields: region, event count
+  expected_evidence: Skip counts.
+  false_positives: None.
+  escalation: None; schedule the in-region run.
+  telemetry: [actiontrail]
+  queries: []
+  basis: verified_doc

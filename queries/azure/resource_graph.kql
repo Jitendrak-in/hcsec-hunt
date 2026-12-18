@@ -1,0 +1,30 @@
+// hcsec-hunt query pack: Azure Resource Graph (current state, not history)
+// Use these to scope exposure: who holds privileged roles now, which NSGs are open now.
+// Run in Resource Graph Explorer or: az graph query -q "<query>" --first 1000
+// Status: syntax checked with Microsoft's Kusto.Language parser; table and property names need a live run.
+
+// @rule AZ-RBAC-002 Current Owner, User Access Administrator and RBAC Administrator assignments held by service principals
+authorizationresources
+| where type =~ "microsoft.authorization/roleassignments"
+| extend roleDefinitionId = tostring(properties.roleDefinitionId), principalId = tostring(properties.principalId),
+         principalType = tostring(properties.principalType), scope = tostring(properties.scope)
+| where principalType =~ "ServicePrincipal"
+| where roleDefinitionId has_any ("8e3af657-a8ff-443c-a75c-2fe8c4bcb635", "18d7d88d-d35e-4fb5-a5c3-7773c20a72d9", "f58310d9-a9f6-439a-9e8d-f62e7b41a168")
+| project principalId, roleDefinitionId, scope, subscriptionId
+
+// @rule AZ-NET-001 NSG rules that currently allow inbound traffic from any source
+resources
+| where type =~ "microsoft.network/networksecuritygroups"
+| mv-expand rule = properties.securityRules
+| where tostring(rule.properties.direction) =~ "Inbound" and tostring(rule.properties.access) =~ "Allow"
+| where tostring(rule.properties.sourceAddressPrefix) in~ ("*", "Internet", "0.0.0.0/0")
+| project subscriptionId, resourceGroup, nsg = name, ruleName = tostring(rule.name),
+          ports = tostring(rule.properties.destinationPortRange), protocol = tostring(rule.properties.protocol)
+
+// @rule AZ-KV-001 Key Vaults reachable from public networks
+resources
+| where type =~ "microsoft.keyvault/vaults"
+| extend publicAccess = tostring(properties.publicNetworkAccess), rbac = tobool(properties.enableRbacAuthorization),
+         defaultAction = tostring(properties.networkAcls.defaultAction)
+| where publicAccess !~ "Disabled" and defaultAction !~ "Deny"
+| project subscriptionId, resourceGroup, name, publicAccess, defaultAction, rbac

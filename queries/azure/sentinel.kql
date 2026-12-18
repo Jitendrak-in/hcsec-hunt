@@ -1,0 +1,228 @@
+// hcsec-hunt query pack: Microsoft Sentinel / Log Analytics (KQL)
+//
+// Assumptions to check before running:
+//   * Tables: AzureActivity, AuditLogs, AADServicePrincipalSignInLogs, AADManagedIdentitySignInLogs,
+//     SigninLogs, AZKVAuditLogs (resource-specific Key Vault logs; use AzureDiagnostics if your vaults
+//     still log in legacy mode). Optional: AWSCloudTrail, DeviceNetworkEvents, DnsEvents.
+//   * Watchlist 'hcsec_automation' built from the inventory (hcsec-hunt export-identities), with columns
+//     identity_key, platform, pattern, credential, privilege_tier, issuer. Azure rows (platform 'azure') hold
+//     the application ID in pattern; user-type automation accounts use platform 'azure-user' and a UPN.
+//   * Edit the start date; the window runs from 1 Nov 2026 to now.
+// Status: written against documented table schemas; syntax still needs a live run in your workspace.
+// Each block starts with a '// @rule' marker and runs on its own.
+
+// @rule AZ-RBAC-001 Role assignments written by automation service principals
+let automation = _GetWatchlist('hcsec_automation') | where platform == "azure" | project AppId = tostring(pattern), IdentityKey = tostring(identity_key);
+AzureActivity
+| where TimeGenerated >= datetime(2026-11-01)
+| where OperationNameValue =~ "MICROSOFT.AUTHORIZATION/ROLEASSIGNMENTS/WRITE"
+| where ActivityStatusValue in~ ("Success", "Succeeded")
+| extend ClaimsJson = parse_json(Claims)
+| extend AppId = tostring(ClaimsJson.appid), Uti = tostring(ClaimsJson.uti)
+| join kind=inner automation on AppId
+| extend RequestBody = parse_json(tostring(parse_json(Properties).requestbody))
+| project TimeGenerated, IdentityKey, AppId, Caller, CallerIpAddress, SubscriptionId, _ResourceId,
+          RoleDefinitionId = tostring(coalesce(RequestBody.properties.roleDefinitionId, RequestBody.Properties.RoleDefinitionId)),
+          AssigneeId = tostring(coalesce(RequestBody.properties.principalId, RequestBody.Properties.PrincipalId)), CorrelationId, Uti
+
+// @rule AZ-RBAC-002 Owner, User Access Administrator or RBAC Administrator granted by anyone
+AzureActivity
+| where TimeGenerated >= datetime(2026-11-01)
+| where OperationNameValue =~ "MICROSOFT.AUTHORIZATION/ROLEASSIGNMENTS/WRITE"
+| where ActivityStatusValue in~ ("Success", "Succeeded")
+| extend RequestBodyText = tostring(parse_json(Properties).requestbody)
+| where RequestBodyText has_any ("8e3af657-a8ff-443c-a75c-2fe8c4bcb635", "18d7d88d-d35e-4fb5-a5c3-7773c20a72d9", "f58310d9-a9f6-439a-9e8d-f62e7b41a168")
+| extend RequestBody = parse_json(RequestBodyText)
+| extend RoleDefinitionId = tostring(coalesce(RequestBody.properties.roleDefinitionId, RequestBody.Properties.RoleDefinitionId))
+| project TimeGenerated, Caller, CallerIpAddress, SubscriptionId, _ResourceId, RoleDefinitionId, CorrelationId
+
+// @rule AZ-RBAC-003 Custom role definitions created or changed
+AzureActivity
+| where TimeGenerated >= datetime(2026-11-01)
+| where OperationNameValue =~ "MICROSOFT.AUTHORIZATION/ROLEDEFINITIONS/WRITE"
+| where ActivityStatusValue in~ ("Success", "Succeeded")
+| project TimeGenerated, Caller, CallerIpAddress, SubscriptionId, _ResourceId, Properties, CorrelationId
+
+// @rule AZ-DEP-001 ARM deployments by automation service principals (compare with run windows)
+let automation = _GetWatchlist('hcsec_automation') | where platform == "azure" | project AppId = tostring(pattern), IdentityKey = tostring(identity_key);
+AzureActivity
+| where TimeGenerated >= datetime(2026-11-01)
+| where OperationNameValue =~ "MICROSOFT.RESOURCES/DEPLOYMENTS/WRITE"
+| extend AppId = tostring(parse_json(Claims).appid)
+| join kind=inner automation on AppId
+| summarize Deployments = count(), FirstSeen = min(TimeGenerated), LastSeen = max(TimeGenerated) by IdentityKey, AppId, SubscriptionId, ResourceGroup
+
+// @rule AZ-KV-001 Key Vault access policy, network or configuration changes
+AzureActivity
+| where TimeGenerated >= datetime(2026-11-01)
+| where OperationNameValue in~ ("MICROSOFT.KEYVAULT/VAULTS/WRITE", "MICROSOFT.KEYVAULT/VAULTS/ACCESSPOLICIES/WRITE")
+| where ActivityStatusValue in~ ("Success", "Succeeded")
+| project TimeGenerated, Caller, CallerIpAddress, _ResourceId, OperationNameValue, Properties, CorrelationId
+
+// @rule AZ-KV-002 Secret reads by automation service principals (needs Key Vault diagnostic logs)
+let automation = _GetWatchlist('hcsec_automation') | where platform == "azure" | project AppId = tostring(pattern), IdentityKey = tostring(identity_key);
+AZKVAuditLogs
+| where TimeGenerated >= datetime(2026-11-01)
+| where OperationName in ("SecretGet", "SecretList", "KeyDecrypt", "CertificateGet")
+| extend AppId = tostring(Identity.claim.appid)
+| join kind=inner automation on AppId
+| project TimeGenerated, IdentityKey, AppId, OperationName, CallerIpAddress, ResultSignature, _ResourceId, Id = tostring(RequestUri)
+
+// @rule AZ-LOG-001 Diagnostic settings deleted or changed
+AzureActivity
+| where TimeGenerated >= datetime(2026-11-01)
+| where OperationNameValue in~ ("MICROSOFT.INSIGHTS/DIAGNOSTICSETTINGS/DELETE", "MICROSOFT.INSIGHTS/DIAGNOSTICSETTINGS/WRITE")
+| where ActivityStatusValue in~ ("Success", "Succeeded")
+| project TimeGenerated, Caller, CallerIpAddress, OperationNameValue, _ResourceId, CorrelationId
+
+// @rule AZ-LOG-002 Defender plans, policy assignments, exemptions and locks weakened
+AzureActivity
+| where TimeGenerated >= datetime(2026-11-01)
+| where OperationNameValue in~ ("MICROSOFT.SECURITY/PRICINGS/WRITE", "MICROSOFT.AUTHORIZATION/POLICYASSIGNMENTS/DELETE",
+                                "MICROSOFT.AUTHORIZATION/POLICYEXEMPTIONS/WRITE", "MICROSOFT.AUTHORIZATION/LOCKS/DELETE")
+| where ActivityStatusValue in~ ("Success", "Succeeded")
+| project TimeGenerated, Caller, CallerIpAddress, OperationNameValue, _ResourceId, Properties, CorrelationId
+
+// @rule AZ-STG-001 Storage keys or account SAS listed by automation service principals
+let automation = _GetWatchlist('hcsec_automation') | where platform == "azure" | project AppId = tostring(pattern), IdentityKey = tostring(identity_key);
+AzureActivity
+| where TimeGenerated >= datetime(2026-11-01)
+| where OperationNameValue in~ ("MICROSOFT.STORAGE/STORAGEACCOUNTS/LISTKEYS/ACTION", "MICROSOFT.STORAGE/STORAGEACCOUNTS/LISTACCOUNTSAS/ACTION")
+| extend AppId = tostring(parse_json(Claims).appid), Uti = tostring(parse_json(Claims).uti)
+| join kind=inner automation on AppId
+| project TimeGenerated, IdentityKey, AppId, CallerIpAddress, _ResourceId, Uti, CorrelationId
+
+// @rule AZ-STG-002 Storage account keys regenerated
+AzureActivity
+| where TimeGenerated >= datetime(2026-11-01)
+| where OperationNameValue =~ "MICROSOFT.STORAGE/STORAGEACCOUNTS/REGENERATEKEY/ACTION"
+| where ActivityStatusValue in~ ("Success", "Succeeded")
+| project TimeGenerated, Caller, CallerIpAddress, _ResourceId, CorrelationId
+
+// @rule AZ-NET-001 NSG rules allowing inbound traffic from any source
+AzureActivity
+| where TimeGenerated >= datetime(2026-11-01)
+| where OperationNameValue in~ ("MICROSOFT.NETWORK/NETWORKSECURITYGROUPS/SECURITYRULES/WRITE", "MICROSOFT.NETWORK/NETWORKSECURITYGROUPS/WRITE")
+| where ActivityStatusValue in~ ("Success", "Succeeded")
+| extend RequestBody = tostring(parse_json(Properties).requestbody)
+| where RequestBody has_any ('"sourceAddressPrefix":"*"', '"sourceAddressPrefix":"Internet"', '"sourceAddressPrefix":"0.0.0.0/0"')
+| where RequestBody has '"access":"Allow"' and RequestBody has '"direction":"Inbound"'
+| project TimeGenerated, Caller, CallerIpAddress, _ResourceId, RequestBody, CorrelationId
+
+// @rule AZ-VM-001 Run Command and extensions pushed by automation service principals
+let automation = _GetWatchlist('hcsec_automation') | where platform == "azure" | project AppId = tostring(pattern), IdentityKey = tostring(identity_key);
+AzureActivity
+| where TimeGenerated >= datetime(2026-11-01)
+| where OperationNameValue in~ ("MICROSOFT.COMPUTE/VIRTUALMACHINES/RUNCOMMAND/ACTION", "MICROSOFT.COMPUTE/VIRTUALMACHINES/RUNCOMMANDS/WRITE",
+                                "MICROSOFT.COMPUTE/VIRTUALMACHINES/EXTENSIONS/WRITE")
+| extend AppId = tostring(parse_json(Claims).appid)
+| join kind=inner automation on AppId
+| project TimeGenerated, IdentityKey, AppId, OperationNameValue, _ResourceId, CallerIpAddress, CorrelationId
+
+// @rule AZ-MI-001 User-assigned identities and their federated credentials created or changed
+AzureActivity
+| where TimeGenerated >= datetime(2026-11-01)
+| where OperationNameValue in~ ("MICROSOFT.MANAGEDIDENTITY/USERASSIGNEDIDENTITIES/WRITE",
+                                "MICROSOFT.MANAGEDIDENTITY/USERASSIGNEDIDENTITIES/FEDERATEDIDENTITYCREDENTIALS/WRITE")
+| where ActivityStatusValue in~ ("Success", "Succeeded")
+| extend RequestBody = parse_json(tostring(parse_json(Properties).requestbody))
+| project TimeGenerated, Caller, CallerIpAddress, _ResourceId, Issuer = tostring(RequestBody.properties.issuer),
+          Subject = tostring(RequestBody.properties.subject), CorrelationId
+
+// @rule AZ-ENTRA-001 Credentials added to automation applications or service principals
+let automation = _GetWatchlist('hcsec_automation') | where platform == "azure" | project AppId = tostring(pattern), IdentityKey = tostring(identity_key);
+AuditLogs
+| where TimeGenerated >= datetime(2026-11-01)
+| where OperationName == "Add service principal credentials" or OperationName startswith "Update application" and OperationName has "Certificates and secrets management"
+| mv-expand Target = TargetResources
+| extend TargetId = tostring(Target.id), TargetName = tostring(Target.displayName)
+| extend Initiator = coalesce(tostring(InitiatedBy.user.userPrincipalName), tostring(InitiatedBy.app.displayName))
+| project TimeGenerated, OperationName, Result, Initiator, TargetId, TargetName, Modified = tostring(Target.modifiedProperties), CorrelationId
+| join kind=leftouter (automation) on $left.TargetId == $right.AppId
+
+// @rule AZ-ENTRA-002 Federated identity credentials changed on app registrations
+// Logged as Update application; confirm the modified-property name against a live export.
+AuditLogs
+| where TimeGenerated >= datetime(2026-11-01)
+| where OperationName == "Update application"
+| mv-expand Target = TargetResources
+| where tostring(Target.modifiedProperties) has "FederatedIdentityCredential"
+| project TimeGenerated, OperationName, Result, InitiatedBy, TargetId = tostring(Target.id), Modified = tostring(Target.modifiedProperties)
+
+// @rule AZ-ENTRA-003 Owners added to applications or service principals
+AuditLogs
+| where TimeGenerated >= datetime(2026-11-01)
+| where OperationName in ("Add owner to application", "Add owner to service principal")
+| project TimeGenerated, OperationName, Result, InitiatedBy, TargetResources, CorrelationId
+
+// @rule AZ-ENTRA-004 App permissions, directory roles and consents granted
+AuditLogs
+| where TimeGenerated >= datetime(2026-11-01)
+| where OperationName in ("Add app role assignment to service principal", "Add member to role", "Add eligible member to role",
+                          "Add delegated permission grant", "Consent to application")
+| project TimeGenerated, OperationName, Result, InitiatedBy, TargetResources, CorrelationId
+
+// @rule AZ-SIGNIN-001 Automation service principal sign-ins by source IP (compare with allowed networks)
+let automation = _GetWatchlist('hcsec_automation') | where platform == "azure" | project AppId = tostring(pattern), IdentityKey = tostring(identity_key);
+AADServicePrincipalSignInLogs
+| where TimeGenerated >= datetime(2026-11-01)
+| join kind=inner automation on AppId
+| summarize SignIns = count(), FirstSeen = min(TimeGenerated), LastSeen = max(TimeGenerated) by IdentityKey, AppId, IPAddress
+
+// @rule AZ-SIGNIN-002 Credential types and key IDs used by automation service principals
+let automation = _GetWatchlist('hcsec_automation') | where platform == "azure" | project AppId = tostring(pattern), IdentityKey = tostring(identity_key), Credential = tostring(credential);
+AADServicePrincipalSignInLogs
+| where TimeGenerated >= datetime(2026-11-01)
+| join kind=inner automation on AppId
+| summarize SignIns = count(), FirstSeen = min(TimeGenerated), LastSeen = max(TimeGenerated)
+    by IdentityKey, AppId, Credential, ClientCredentialType, ServicePrincipalCredentialKeyId
+
+// @rule AZ-SIGNIN-003 Hours with ten or more failed sign-ins per automation service principal
+let automation = _GetWatchlist('hcsec_automation') | where platform == "azure" | project AppId = tostring(pattern), IdentityKey = tostring(identity_key);
+AADServicePrincipalSignInLogs
+| where TimeGenerated >= datetime(2026-11-01)
+| where ResultType != "0"
+| join kind=inner automation on AppId
+| summarize Failures = count(), Codes = make_set(ResultType, 10), IPs = make_set(IPAddress, 20) by IdentityKey, AppId, bin(TimeGenerated, 1h)
+| where Failures >= 10
+
+// @rule AZ-SIGNIN-004 Federated sign-ins joined to the Activity Log calls they produced (uti)
+let automation = _GetWatchlist('hcsec_automation') | where platform == "azure" | project AppId = tostring(pattern), IdentityKey = tostring(identity_key);
+AADServicePrincipalSignInLogs
+| where TimeGenerated >= datetime(2026-11-01)
+| where ResultType == "0"
+| join kind=inner automation on AppId
+| project SignInTime = TimeGenerated, IdentityKey, AppId, IPAddress, ClientCredentialType, UniqueTokenIdentifier
+| join kind=leftouter (
+    AzureActivity
+    | where TimeGenerated >= datetime(2026-11-01)
+    | extend Uti = tostring(parse_json(Claims).uti)
+    | summarize Calls = count(), Operations = make_set(OperationNameValue, 50) by Uti
+  ) on $left.UniqueTokenIdentifier == $right.Uti
+| project SignInTime, IdentityKey, AppId, IPAddress, ClientCredentialType, Calls, Operations
+
+// @rule AZ-SIGNIN-005 Interactive sign-ins by user-type automation accounts
+let automation_users = _GetWatchlist('hcsec_automation') | where platform == "azure-user" | project UserPrincipalName = tostring(pattern), IdentityKey = tostring(identity_key);
+SigninLogs
+| where TimeGenerated >= datetime(2026-11-01)
+| join kind=inner automation_users on UserPrincipalName
+| project TimeGenerated, IdentityKey, UserPrincipalName, AppDisplayName, IPAddress, ResultType, ConditionalAccessStatus
+
+// @rule AZ-SIGNIN-006 HCP Terraform-federated service principals signing in after 9 Dec 2026 16:13 UTC
+let hcp = _GetWatchlist('hcsec_automation') | where platform == "azure" and tostring(issuer) == "app.terraform.io" | project AppId = tostring(pattern), IdentityKey = tostring(identity_key);
+AADServicePrincipalSignInLogs
+| where TimeGenerated >= datetime(2026-12-09T16:13:00Z)
+| join kind=inner hcp on AppId
+| project TimeGenerated, IdentityKey, AppId, IPAddress, ResultType, ClientCredentialType, UniqueTokenIdentifier
+
+// @rule IOC-001 HCSEC-2026-64 indicators across Azure, Entra, AWS (if connected) and endpoint network data
+let ioc_ips = dynamic(["154.192.25.245", "32.197.127.15", "84.75.40.249", "82.47.0.124"]);
+let ioc_domains = dynamic(["euploading.com", "lhr.life"]);
+union isfuzzy=true
+    (AzureActivity | where TimeGenerated >= datetime(2026-11-01) and CallerIpAddress in (ioc_ips) | project TimeGenerated, Source = "AzureActivity", Indicator = CallerIpAddress, Who = Caller),
+    (SigninLogs | where TimeGenerated >= datetime(2026-11-01) and IPAddress in (ioc_ips) | project TimeGenerated, Source = "SigninLogs", Indicator = IPAddress, Who = UserPrincipalName),
+    (AADServicePrincipalSignInLogs | where TimeGenerated >= datetime(2026-11-01) and IPAddress in (ioc_ips) | project TimeGenerated, Source = "SPSignIn", Indicator = IPAddress, Who = AppId),
+    (AWSCloudTrail | where TimeGenerated >= datetime(2026-11-01) and SourceIpAddress in (ioc_ips) | project TimeGenerated, Source = "AWSCloudTrail", Indicator = SourceIpAddress, Who = UserIdentityArn),
+    (DeviceNetworkEvents | where TimeGenerated >= datetime(2026-11-01) and (RemoteIP in (ioc_ips) or RemoteUrl has_any (ioc_domains)) | project TimeGenerated, Source = "DeviceNetworkEvents", Indicator = coalesce(RemoteUrl, RemoteIP), Who = DeviceName),
+    (DnsEvents | where TimeGenerated >= datetime(2026-11-01) and Name has_any (ioc_domains) | project TimeGenerated, Source = "DnsEvents", Indicator = Name, Who = ClientIP)
+| order by TimeGenerated asc

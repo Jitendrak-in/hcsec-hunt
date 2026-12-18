@@ -1,0 +1,74 @@
+# hcsec-hunt investigation configuration (example). Every value below is a placeholder.
+case_id: HCSEC-2026-64-EXAMPLE
+
+window:
+  start: "2026-11-01T00:00:00Z"      # brief: 1 Nov 2026 to the run date; extend backwards when an identity needs it
+  end: null                           # null = now
+  focus_windows:                      # investigation windows, not attacker dwell-time boundaries
+    - {name: pre-ci-compromise, start: "2026-12-04T00:00:00Z", end: "2026-12-05T23:59:59Z"}
+    - {name: follow-on, start: "2026-12-05T00:00:00Z", end: "2026-12-09T16:13:00Z"}
+    - {name: post-disclosure, start: "2026-12-09T16:13:00Z", end: null}
+
+hcp_terraform:
+  hostname: app.terraform.io          # use app.eu.terraform.io for the EU region, or your TFE hostname
+  organizations: [EXAMPLE-ORG]
+  suspension:                         # HashiCorp suspended HCP Terraform at 16:13 UTC on 9 Dec 2026
+    start: "2026-12-09T16:13:00Z"
+    end: null                         # set when HashiCorp restores service
+
+correlation:
+  run_tolerance_minutes: 15           # clock skew and delivery delay around run and phase windows
+  session_default_minutes: 60         # assumed credential lifetime when the federation event gives none
+  require_change_for_routine: true    # a run alone is not approval: HCP Terraform itself was breached. Set false only
+                                      # where production runs have no change records, and keep TFC-RUN-001 clean
+  cross_cloud_window_hours: 6
+  approved_change_states: [approved, scheduled, implement, implemented, review, closed]
+
+baseline:
+  identities: baseline/identities.example.yaml
+  change_records: baseline/change_records.example.csv
+  baseline_period: {start: "2026-09-01T00:00:00Z", end: "2026-10-31T23:59:59Z"}  # for dormant-identity checks
+  run_history_coverage:               # declare run history you imported by hand; collectors record their own
+    - {source: hcp_terraform_runs, key: "EXAMPLE-ORG/*", start: "2026-11-01T00:00:00Z", end: "2026-12-14T00:00:00Z", complete: false}
+
+state_backends:                       # marks state access in data-plane logs (AWS-STATE-001, GCP-STATE-001)
+  aws_s3: [{bucket: example-tfstate-bucket, key_prefix: "env/"}]
+  gcs: [{bucket: example-tfstate}]
+  azure_blob: [{account: exampletfstate, container: tfstate}]
+  alibaba_oss: []
+
+managed_scopes:                       # scopes that must show telemetry; empty ones become GAP-001 findings
+  aws_accounts: ["111111111111"]
+  azure_subscriptions: ["00000000-0000-4000-8000-0000000000aa"]
+  gcp_projects: [example-project]
+  alibaba_accounts: []
+
+asset_criticality:                    # substring of scope, target or identity key -> level
+  - {pattern: "111111111111", level: critical}
+  - {pattern: "prod", level: high}
+
+iocs:
+  file: null                          # null = packaged list (HashiCorp official plus labelled third-party)
+  include_third_party: true
+
+privacy:
+  human_principal_mode: pseudonymize  # pseudonymize | redact | clear (clear requires dpia_reference)
+  dpia_reference: null                # cross-source correlation of human identities needs an approved DPIA
+  pseudonym_key_env: HCSEC_PSEUDONYM_KEY
+
+residency:
+  run_location: global                # cn-mainland when this instance runs inside mainland China
+
+github:
+  protected_branches: [main, master, "release/*"]
+  allowed_dispatchers: []             # logins allowed to dispatch or re-run workflows
+  hcp_terraform_integration_actors: []  # the HCP Terraform GitHub App or OAuth app actor names in your audit log
+  excluded_bot_branch_prefixes: [dependabot/, renovate/]
+  allowed_runner_groups: {}           # {"example-org/infra": [prod-runners, github-hosted]}
+
+hcp_terraform_baseline:
+  expected_run_sources: {}            # {"prod-*": [tfe-vcs]}
+  expected_run_creators: {}           # {"prod-*": [user-xxxx]}
+
+thresholds: {}                        # per-rule aggregate thresholds, e.g. {AWS-REC-001: 20}
+change_ref_pattern: '\b(?:CHG|CR|RFC)[-_ ]?\d{4,}\b'

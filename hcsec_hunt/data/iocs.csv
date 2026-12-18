@@ -1,0 +1,18 @@
+indicator,type,source,official,notes
+154.192.25.245,ip,HashiCorp HCSEC-2026-64 (7 Dec 2026),yes,Published by HashiCorp
+32.197.127.15,ip,HashiCorp HCSEC-2026-64 (7 Dec 2026),yes,Published by HashiCorp; Aikido reports exfiltration on ports 8443 and 18739
+84.75.40.249,ip,HashiCorp HCSEC-2026-64 (7 Dec 2026),yes,Published by HashiCorp
+euploading.com,domain,HashiCorp HCSEC-2026-64 (7 Dec 2026),yes,Published by HashiCorp
+app.lhr.life,domain,HashiCorp HCSEC-2026-64 (7 Dec 2026),yes,Published by HashiCorp; tunnel service - match subdomains
+82.47.0.124,ip,Aikido (7 Dec 2026),no,Test request at 14:37:29 UTC on 5 Dec; not confirmed by HashiCorp
+webhook.site,domain,Aikido (7 Dec 2026),no,Exfiltration endpoints; legitimate service - hunt in CI egress only
+hc-github-team-secure-vault-core,account,Aikido (7 Dec 2026),no,HashiCorp bot account used on 5 Dec
+hashibot-web,account,Aikido (7 Dec 2026),no,HashiCorp bot account used on 5 Dec
+hc-github-team-secure-quality,account,CodeAnt (Dec 2026),no,Third account reported by one source only
+^probe-[0-9]{4}-,branch_regex,Aikido (7 Dec 2026),no,Branch pattern
+^ci/(envprobe|awsex|preview-env)-,branch_regex,Aikido (7 Dec 2026),no,Branch pattern
+^wfx-docs$,branch_regex,wfx-loot campaign (Nov 2026),no,Separate campaign; no public link to HashiCorp
+^zz-probe-.*\.yml$|^ci-exfil-[0-9]+\.yml$|^zz-[0-9]+-check\.yml$,workflow_file_regex,Aikido (7 Dec 2026),no,Workflow file names
+docs: dependency audit notes,pr_title,wfx-loot campaign (Nov 2026),no,Probe pull request title
+89695abb392d5cfd4972672961e644bb46baa98aa1ed7173c2a2816c762735cf,sha256,wfx-loot campaign (Nov 2026),no,Stealer script hash
+curl/8.18.0,user_agent,Aikido (7 Dec 2026),no,Weak on its own; raises confidence only alongside another match

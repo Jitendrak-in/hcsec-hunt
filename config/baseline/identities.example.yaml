@@ -1,0 +1,65 @@
+# Automation identity inventory (example). Replace every entry with your own; nothing here is real.
+# Matching: principal_patterns are case-insensitive globs against the normalized principal (role ARN, SA
+# email, RAM user, assumed-role session ARN); app_ids/object_ids match Entra claims; logins match GitHub actors.
+identities:
+  - key: tfc-aws-network-apply
+    platform: aws
+    owner: platform-network@example.invalid
+    privilege_tier: 0                 # 0 = can change identity or org-wide controls, 1 = broad infra, 2 = scoped
+    principal_patterns:
+      - arn:aws:iam::111111111111:role/EXAMPLE-tfc-network-apply
+      - arn:aws:sts::111111111111:assumed-role/EXAMPLE-tfc-network-apply/*
+    credential: oidc_federation       # oidc_federation | static_key | client_secret | certificate | sa_key | managed_identity | pat | app_token
+    issuer: app.terraform.io
+    allowed_subjects:
+      - "organization:EXAMPLE-ORG:project:networking:workspace:prod-network:run_phase:*"
+    run_sources:
+      - {platform: hcp_terraform, organization: EXAMPLE-ORG, workspaces: [prod-network]}
+    allowed_source_cidrs: []          # leave empty for HCP-hosted runs, which have no fixed egress IPs
+    allowed_regions: [eu-west-1, us-east-1]
+    expected_user_agents: ["Terraform/"]
+    deployment_windows: ["Mon-Fri 05:00-21:00 UTC"]
+    held_in_hcp_terraform: false      # true when static credentials for this identity sit in HCP Terraform variables
+    lineage: hcpt:EXAMPLE-ORG/prod-network
+
+  - key: gha-aws-deploy
+    platform: aws
+    privilege_tier: 1
+    principal_patterns: ["arn:aws:iam::111111111111:role/EXAMPLE-gha-deploy", "arn:aws:sts::111111111111:assumed-role/EXAMPLE-gha-deploy/*"]
+    credential: oidc_federation
+    issuer: token.actions.githubusercontent.com
+    allowed_subjects: ["repo:example-org/infra:ref:refs/heads/main", "repo:example-org/infra:environment:prod"]
+    run_sources:
+      - {platform: github_actions, repos: [example-org/infra], branches: [main]}
+    lineage: github:example-org/infra
+
+  - key: azure-tfc-sp
+    platform: azure
+    privilege_tier: 0
+    app_ids: ["00000000-0000-4000-8000-000000000001"]
+    credential: oidc_federation
+    issuer: app.terraform.io
+    run_sources:
+      - {platform: hcp_terraform, organization: EXAMPLE-ORG, workspaces: [prod-azure]}
+    known_key_ids: []                 # credential key IDs expected in sign-ins; others raise AZ-SIGNIN-002
+    lineage: hcpt:EXAMPLE-ORG/prod-azure
+
+  - key: gcp-tfc-sa
+    platform: gcp
+    privilege_tier: 1
+    principal_patterns: ["EXAMPLE-tfc@example-project.iam.gserviceaccount.com"]
+    credential: oidc_federation
+    issuer: app.terraform.io
+    allowed_subjects: ["organization:EXAMPLE-ORG:project:data:workspace:prod-gcp:run_phase:*"]
+    run_sources:
+      - {platform: hcp_terraform, organization: EXAMPLE-ORG, workspaces: [prod-gcp]}
+
+  - key: alicloud-terraform-ak
+    platform: alibaba
+    privilege_tier: 1
+    principal_patterns: ["EXAMPLE-terraform-ci"]
+    credential: static_key
+    allowed_source_cidrs: ["198.51.100.0/24"]
+    run_sources:
+      - {platform: jenkins, pipelines: ["alicloud-deploy*"]}
+    held_in_hcp_terraform: false

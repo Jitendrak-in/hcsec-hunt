@@ -1,0 +1,36 @@
+```hcsec-hunt query pack: Splunk SPL```
+```Assumes the Splunk Add-on for AWS (sourcetype aws:cloudtrail) and a GitHub audit-log stream```
+```(sourcetype github:enterprise:audit or your equivalent). Replace index names. Edit earliest/latest.```
+```Status: written against the add-ons' documented field names; not yet run in a live Splunk.```
+
+```@rule AWS-STS-001 Web-identity federation into automation roles. The lookup needs match_type WILDCARD(pattern) for * patterns```
+index=aws sourcetype=aws:cloudtrail eventSource=sts.amazonaws.com eventName=AssumeRoleWithWebIdentity earliest=11/01/2026:00:00:00
+| eval role_arn=spath(_raw, "requestParameters.roleArn"), subject=spath(_raw, "responseElements.subjectFromWebIdentityToken")
+| lookup hcsec_automation_identities.csv pattern AS role_arn OUTPUT identity_key
+| where isnotnull(identity_key)
+| table _time recipientAccountId identity_key role_arn subject sourceIPAddress userAgent errorCode eventID
+
+```@rule AWS-STS-003 HCP Terraform federation after the suspension began```
+index=aws sourcetype=aws:cloudtrail eventName=AssumeRoleWithWebIdentity earliest=12/09/2026:16:13:00 "app.terraform.io"
+| table _time recipientAccountId requestParameters.roleArn userIdentity.userName sourceIPAddress errorCode eventID
+
+```@rule AWS-LOG-001 CloudTrail stopped, deleted or narrowed```
+index=aws sourcetype=aws:cloudtrail eventSource=cloudtrail.amazonaws.com eventName IN (StopLogging, DeleteTrail, UpdateTrail, PutEventSelectors) earliest=11/01/2026:00:00:00
+| table _time recipientAccountId userIdentity.arn eventName requestParameters.name sourceIPAddress
+
+```@rule GH-WF-001 Jobs that received secrets from refs outside protected branches```
+index=github sourcetype=github:enterprise:audit action=workflows.prepared_workflow_job earliest=11/01/2026:00:00:00
+| rex field=job_workflow_ref "@refs/heads/(?<branch>.+)$"
+| where isnotnull(branch) AND NOT match(branch, "^(main|master|release/.*)$")
+| eval secrets=mvcount(secrets_passed)
+| where secrets > 0
+| table _time actor repo job_workflow_ref branch secrets runner_group_name is_hosted_runner workflow_run_id
+
+```@rule IOC-001 Official HCSEC-2026-64 indicators in any index (network, DNS, proxy, cloud audit)```
+index=* earliest=11/01/2026:00:00:00 ("154.192.25.245" OR "32.197.127.15" OR "84.75.40.249" OR "euploading.com" OR "lhr.life")
+| stats count min(_time) AS first_seen max(_time) AS last_seen BY index sourcetype host
+| convert ctime(first_seen) ctime(last_seen)
+
+```@rule IOC-002 Third-party indicators: HashiCorp bot accounts, probe and wfx-loot branches, exfil endpoints```
+index=github earliest=11/01/2026:00:00:00 (actor IN ("hashibot-web", "hc-github-team-secure-vault-core", "hc-github-team-secure-quality") OR head_branch="wfx-docs" OR head_branch="probe-*" OR head_branch="ci/envprobe-*" OR head_branch="ci/awsex-*")
+| table _time action actor repo head_branch workflow_run_id

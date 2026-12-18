@@ -1,0 +1,3 @@
+change_id,state,type,start_utc,end_utc,identities,scopes,workspaces,repos,principals,approver
+CHG0000001,approved,standard,2026-11-01T00:00:00Z,2026-12-31T23:59:59Z,tfc-aws-network-apply,,prod-network,,,cab@example.invalid
+CHG0000002,approved,emergency,2026-12-10T10:00:00Z,2026-12-10T12:00:00Z,alicloud-terraform-ak,,,,,duty-manager@example.invalid

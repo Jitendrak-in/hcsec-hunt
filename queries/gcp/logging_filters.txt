@@ -1,0 +1,106 @@
+# hcsec-hunt query pack: Google Cloud Logging query language (Logs Explorer or `gcloud logging read`)
+#
+# Usage: gcloud logging read "$(sed -n '/@rule GCP-IAM-001/,/^$/p' logging_filters.txt | grep -v '^#')" \
+#          --project=EXAMPLE-PROJECT --format=json > gcp-iam-001.json
+# Scope: run per project, or on an aggregated organization log bucket view.
+# Data Access logs (iamcredentials, sts, secretmanager, storage) exist only where they were enabled,
+# and stay 30 days in _Default unless retention was changed. Admin Activity logs stay 400 days.
+# Each block starts with '# @rule' and ends at the next blank line. Edit the timestamp.
+
+# @rule GCP-IAM-001 Service account keys created or uploaded
+logName:"cloudaudit.googleapis.com%2Factivity"
+protoPayload.methodName=("google.iam.admin.v1.CreateServiceAccountKey" OR "google.iam.admin.v1.UploadServiceAccountKey")
+timestamp>="2026-11-01T00:00:00Z"
+
+# @rule GCP-IAM-002 IAM policy changes that add privileged roles
+logName:"cloudaudit.googleapis.com%2Factivity"
+protoPayload.methodName:"SetIamPolicy"
+protoPayload.serviceData.policyDelta.bindingDeltas.action="ADD"
+protoPayload.serviceData.policyDelta.bindingDeltas.role=("roles/owner" OR "roles/editor" OR "roles/iam.serviceAccountTokenCreator" OR "roles/iam.serviceAccountUser" OR "roles/iam.serviceAccountKeyAdmin" OR "roles/resourcemanager.projectIamAdmin" OR "roles/iam.securityAdmin" OR "roles/iam.workloadIdentityPoolAdmin")
+timestamp>="2026-11-01T00:00:00Z"
+
+# @rule GCP-IAM-003 Service accounts and custom roles created or updated
+logName:"cloudaudit.googleapis.com%2Factivity"
+protoPayload.methodName=("google.iam.admin.v1.CreateServiceAccount" OR "google.iam.admin.v1.CreateRole" OR "google.iam.admin.v1.UpdateRole")
+timestamp>="2026-11-01T00:00:00Z"
+
+# @rule GCP-IAM-004 Workload identity pools and providers created, updated or undeleted
+logName:"cloudaudit.googleapis.com%2Factivity"
+protoPayload.serviceName="iam.googleapis.com"
+protoPayload.methodName=~"WorkloadIdentityPools\.(Create|Update|Undelete)WorkloadIdentityPool"
+timestamp>="2026-11-01T00:00:00Z"
+
+# @rule GCP-IMP-001 Service account token minting (Data Access logs for IAM must be enabled)
+logName:"cloudaudit.googleapis.com%2Fdata_access"
+protoPayload.serviceName="iamcredentials.googleapis.com"
+protoPayload.methodName=("GenerateAccessToken" OR "GenerateIdToken" OR "SignJwt" OR "SignBlob")
+timestamp>="2026-11-01T00:00:00Z"
+
+# @rule GCP-IMP-002 Token minting by federated subjects (review principalSubject against allowed_subjects)
+logName:"cloudaudit.googleapis.com%2Fdata_access"
+protoPayload.serviceName="iamcredentials.googleapis.com"
+protoPayload.authenticationInfo.principalSubject:"workloadIdentityPools"
+timestamp>="2026-11-01T00:00:00Z"
+
+# @rule GCP-IMP-003 HCP Terraform subjects used after the suspension began
+logName:"cloudaudit.googleapis.com%2Fdata_access"
+protoPayload.serviceName=("iamcredentials.googleapis.com" OR "sts.googleapis.com")
+protoPayload.authenticationInfo.principalSubject:"organization:"
+timestamp>="2026-12-09T16:13:00Z"
+
+# @rule GCP-STS-001 Workload identity token exchanges (Security Token Service Data Access logs)
+logName:"cloudaudit.googleapis.com%2Fdata_access"
+protoPayload.serviceName="sts.googleapis.com"
+protoPayload.methodName="google.identity.sts.v1.SecurityTokenService.ExchangeToken"
+timestamp>="2026-11-01T00:00:00Z"
+
+# @rule GCP-SEC-001 Secret Manager secret versions accessed
+logName:"cloudaudit.googleapis.com%2Fdata_access"
+protoPayload.methodName="google.cloud.secretmanager.v1.SecretManagerService.AccessSecretVersion"
+timestamp>="2026-11-01T00:00:00Z"
+
+# @rule GCP-STATE-001 Terraform state objects read or written (edit the bucket name)
+logName:"cloudaudit.googleapis.com%2Fdata_access"
+protoPayload.serviceName="storage.googleapis.com"
+protoPayload.methodName=("storage.objects.get" OR "storage.objects.create" OR "storage.objects.delete")
+protoPayload.resourceName:"projects/_/buckets/example-tfstate/"
+timestamp>="2026-11-01T00:00:00Z"
+
+# @rule GCP-LOG-001 Sinks, exclusions, log buckets or audit configuration changed
+# Audit-config removals appear on the Resource Manager SetIamPolicy of the project, folder or organization.
+logName:"cloudaudit.googleapis.com%2Factivity"
+(protoPayload.methodName=~"ConfigServiceV2\.(DeleteSink|UpdateSink|CreateExclusion|UpdateExclusion|DeleteBucket|UpdateBucket)" OR protoPayload.serviceData.policyDelta.auditConfigDeltas.action="REMOVE")
+timestamp>="2026-11-01T00:00:00Z"
+
+# @rule GCP-ORG-001 Organization policy constraints changed
+logName:"cloudaudit.googleapis.com%2Factivity"
+protoPayload.methodName=~"(?i)(SetOrgPolicy|ClearOrgPolicy|OrgPolicy\.(CreatePolicy|UpdatePolicy|DeletePolicy))$"
+timestamp>="2026-11-01T00:00:00Z"
+
+# @rule GCP-NET-001 Firewall rules opened to 0.0.0.0/0
+logName:"cloudaudit.googleapis.com%2Factivity"
+protoPayload.methodName=~"compute\.firewalls\.(insert|patch|update)$"
+protoPayload.request.sourceRanges="0.0.0.0/0"
+timestamp>="2026-11-01T00:00:00Z"
+
+# @rule GCP-CMP-001 Instance or project metadata changes (SSH keys, startup scripts)
+# The audit log omits the metadata values: read current metadata with a read-only describe call.
+logName:"cloudaudit.googleapis.com%2Factivity"
+protoPayload.methodName=~"compute\.(instances\.setMetadata|projects\.setCommonInstanceMetadata)$"
+timestamp>="2026-11-01T00:00:00Z"
+
+# @rule GCP-IDN-001 Activity by an automation service account (review callerIp and user agent; edit the account)
+logName:"cloudaudit.googleapis.com"
+protoPayload.authenticationInfo.principalEmail="tfc-apply@example-project.iam.gserviceaccount.com"
+timestamp>="2026-11-01T00:00:00Z"
+
+# @rule GCP-IDN-002 Calls authenticated with a service account key
+logName:"cloudaudit.googleapis.com"
+protoPayload.authenticationInfo.serviceAccountKeyName:"keys/"
+timestamp>="2026-11-01T00:00:00Z"
+
+# @rule GCP-REC-001 Permission-denied calls by service accounts
+logName:"cloudaudit.googleapis.com"
+protoPayload.status.code=7
+protoPayload.authenticationInfo.principalEmail:"gserviceaccount.com"
+timestamp>="2026-11-01T00:00:00Z"

@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hcsec-hunt"
+version = "0.1.0"
+description = "Read-only, evidence-preserving hunt toolkit for HCSEC-2026-64 exposure across AWS, Azure, Google Cloud, Alibaba Cloud, GitHub, HCP Terraform and CI/CD"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = ["PyYAML>=6.0", "requests>=2.31"]
+
+[project.optional-dependencies]
+aws = ["boto3>=1.34"]
+azure = ["azure-identity>=1.15"]
+gcp = ["google-auth>=2.29"]
+test = ["pytest>=8", "boto3>=1.34", "sqlglot>=25"]
+
+[project.scripts]
+hcsec-hunt = "hcsec_hunt.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["hcsec_hunt*"]
+
+[tool.setuptools.package-data]
+hcsec_hunt = ["rules/catalog.yaml", "data/*.csv"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

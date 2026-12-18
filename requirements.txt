@@ -1,0 +1,9 @@
+PyYAML>=6.0
+requests>=2.31
+# optional, per platform
+boto3>=1.34          # AWS collector
+azure-identity>=1.15 # Azure collector, when not passing tokens through the environment
+google-auth>=2.29    # GCP collector, when not passing a token through the environment
+# tests
+pytest>=8
+sqlglot>=25
