@@ -7,7 +7,7 @@ Dec 14, 2026 · @Jitendra Kumar
 This playbook is Phase 1 of the HCSEC-2026-64 investigation: verified incident facts, the investigation design and hunting procedures for seven workstreams. It holds no enterprise data, identities or findings; every account, workspace and identity named in it is a placeholder until platform teams supply the real inventory.
 
 - **Incident facts** were checked on 14 Dec 2026 against HashiCorp's bulletin (update of 11 Dec, 18:25 UTC) and status page. Third-party research appears only where labelled as such.
-- **Companion artifacts:** the [threat-hunting matrix](https://claude.ai/artifact/35uudgNGjdBEvNmsCTCZUz), with one row per detection rule (126 rules), and a read-only toolkit with unit tests. Section D records what was tested and what still needs live validation.
+- **Companion artifacts:** the [threat-hunting matrix](https://github.com/Jitendrak-in/hcsec-hunt/blob/main/docs/HCSEC-2026-64%20threat-hunting%20matrix.xlsx), with one row per detection rule (126 rules), and a read-only toolkit with unit tests. Section D records what was tested and what still needs live validation.
 - **Times** are UTC. **Hunting window:** 1 Nov 2026 to the run date, extended backwards when an identity's history calls for it.
 - **Finding classes:** Confirmed malicious (analyst decision only) · Suspicious · Legitimate but unusual · Unverified exposure · Telemetry gap.
 - **Privacy:** correlating human identities across sources (developers, token owners, interactive sign-ins) is high-risk processing and needs a DPIA via your privacy office before it runs on live data. The toolkit pseudonymizes human principals by default and keeps mainland-China logs in-region.
@@ -568,5 +568,5 @@ The incident facts were checked on 14 Dec 2026. The platform facts were checked 
 
 **Companion artifacts**
 
-- [Threat-hunting matrix](https://claude.ai/artifact/35uudgNGjdBEvNmsCTCZUz)
+- [Threat-hunting matrix](https://github.com/Jitendrak-in/hcsec-hunt/blob/main/docs/HCSEC-2026-64%20threat-hunting%20matrix.xlsx)
 - Toolkit `hcsec-hunt` 0.1.0, including `docs/verification.md`

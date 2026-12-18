@@ -4,9 +4,9 @@ As of 14 Dec 2026. This is phase 1 of the investigation: design, hunting procedu
 
 ## Where things are
 
-- Playbook (doc): https://claude.ai/artifact/1ws9KFsriB3oXPbT3fwAXq. It covers the incident baseline, exposure assessment, hunting workstreams W1 to W7, correlation scenarios A to J, reporting standards and execution priorities.
-- Threat-hunting matrix (sheet): https://claude.ai/artifact/35uudgNGjdBEvNmsCTCZUz. It has 126 rules, each with log fields, detection logic, expected evidence, false-positive criteria and query references.
-- Toolkit: `hcsec-hunt` 0.1.0, delivered as a zip in the chat of 14 Dec 2026. It is read-only Python, with query packs for Athena, Sentinel, Logs Explorer, BigQuery, SLS, Splunk and the GitHub and HCP Terraform APIs.
+- Playbook (doc): `docs/HCSEC-2026-64 multi-cloud investigation playbook.md` (also as .docx). It covers the incident baseline, exposure assessment, hunting workstreams W1 to W7, correlation scenarios A to J, reporting standards and execution priorities.
+- Threat-hunting matrix (sheet): `docs/HCSEC-2026-64 threat-hunting matrix.xlsx`. It has 126 rules, each with log fields, detection logic, expected evidence, false-positive criteria and query references.
+- Toolkit: `hcsec-hunt` 0.1.0, in this repository. It is read-only Python, with query packs for Athena, Sentinel, Logs Explorer, BigQuery, SLS, Splunk and the GitHub and HCP Terraform APIs.
 
 ## Incident facts (HashiCorp bulletin, update of 11 Dec 18:25 UTC)
 
