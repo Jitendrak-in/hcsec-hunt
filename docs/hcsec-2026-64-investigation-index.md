@@ -1,10 +1,10 @@
 # HCSEC-2026-64 investigation: index
 
-As of 14 Dec 2026. This is phase 1 of the investigation: design, hunting procedures and a tested toolkit. It holds no enterprise data or findings yet.
+As of 14 Dec 2026. This is a worked example of a vendor-breach investigation, using HCSEC-2026-64 as the case: design, hunting procedures and a tested toolkit. It is not a record of any organization's investigation and holds no enterprise data or findings.
 
 ## Where things are
 
-- Playbook (doc): `docs/HCSEC-2026-64 multi-cloud investigation playbook.md` (also as .docx). It covers the incident baseline, exposure assessment, hunting workstreams W1 to W7, correlation scenarios A to J, reporting standards and execution priorities.
+- Playbook (doc): `docs/HCSEC-2026-64 multi-cloud investigation playbook.md` (also as .docx). It covers the incident baseline, exposure assessment, hunting workstreams W1 to W7, correlation scenarios A to J, reporting standards and a suggested order of work.
 - Threat-hunting matrix (sheet): `docs/HCSEC-2026-64 threat-hunting matrix.xlsx`. It has 126 rules, each with log fields, detection logic, expected evidence, false-positive criteria and query references.
 - Toolkit: `hcsec-hunt` 0.1.0, in this repository. It is read-only Python, with query packs for Athena, Sentinel, Logs Explorer, BigQuery, SLS, Splunk and the GitHub and HCP Terraform APIs.
 

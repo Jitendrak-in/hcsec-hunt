@@ -1,10 +1,10 @@
-# HCSEC-2026-64 multi-cloud investigation playbook
+# HCSEC-2026-64 multi-cloud investigation playbook: a worked example
 
-Dec 14, 2026 · @Jitendra Kumar
+Dec 14, 2026 · Jitendra Kumar
 
 ## Status and scope
 
-This playbook is Phase 1 of the HCSEC-2026-64 investigation: verified incident facts, the investigation design and hunting procedures for seven workstreams. It holds no enterprise data, identities or findings; every account, workspace and identity named in it is a placeholder until platform teams supply the real inventory.
+This is a worked example of how an organization could investigate its exposure to a breached CI/CD or infrastructure-as-code vendor, using HashiCorp's HCSEC-2026-64 as the case. It covers verified incident facts, an investigation design and hunting procedures for seven workstreams. It is not a record of any organization's investigation and holds no enterprise data, identities or findings. Every account, workspace, identity and role named in it is a placeholder; adapt them to your own teams and inventory.
 
 - **Incident facts** were checked on 14 Dec 2026 against HashiCorp's bulletin (update of 11 Dec, 18:25 UTC) and status page. Third-party research appears only where labelled as such.
 - **Companion artifacts:** the [threat-hunting matrix](https://github.com/Jitendrak-in/hcsec-hunt/blob/main/docs/HCSEC-2026-64%20threat-hunting%20matrix.xlsx), with one row per detection rule (126 rules), and a read-only toolkit with unit tests. Section D records what was tested and what still needs live validation.
@@ -501,24 +501,24 @@ The statement always carries its window and its gaps. For example: *"No suspicio
 
 `executive_summary.md` from `analyze` fills the counts, per-platform statements and top findings. The analyst writes the bottom line.
 
-## Execution priority and owners
+## Suggested order of work
 
-Preservation runs before analysis because the evidence clock runs out first. The suspension hunts come next because they need no run history and any hit is critical. The dates below are proposals; each role still needs a named owner from the incident lead.
+Preservation runs before analysis because the evidence clock runs out first. Hunts for activity after the vendor's cutoff come next, because they need no run history and any hit is critical. Day 0 is the day the vendor discloses. The roles are typical owners; map them to your own teams.
 
-- [ ] **14 Dec · Terraform platform owner:** ask HashiCorp in writing to preserve the audit trail, run history and state-version history from 1 Nov.
-- [ ] **14 Dec · DevSecOps:** export the GitHub audit log with `workflows.*` events, and confirm the audit-log stream.
-- [ ] **14 Dec · IAM:** export Entra service-principal and managed-identity sign-ins and audit logs.
-- [ ] **14 Dec · Cloud security:** copy Google Cloud Data Access entries out of `_Default`. Each day's delay loses another day of entries.
-- [ ] **15 Dec · Incident lead:** request a DPIA from your privacy office. Until it is approved, hold cross-source joins of people, IP matching across clouds (scenario J) and any transfer of IPs into China.
-- [ ] **15 Dec · Incident lead:** answer the nine exposure questions and rate each path.
-- [ ] **15 Dec · SOC:** run the suspension hunts `AWS-STS-003`, `AZ-SIGNIN-006` and `GCP-IMP-003`. Run `TFC-RUN-002` on a HashiCorp export, or once service returns.
-- [ ] **15 Dec · Cloud security and IAM:** build the identity inventory and change-record extract; pass `validate-config`.
-- [ ] **16 Dec · IAM:** run `review-trust` and `NHI-001` to `003`; record last-used data; schedule rotation of probable exposures.
-- [ ] **16 Dec · SOC:** run the W1 to W5 query packs in the SIEM and feed the exports to `analyze`.
-- [ ] **16 Dec · Alibaba Cloud owner (if in scope):** run the mainland-China pass inside the region.
-- [ ] **Before 19 Dec · Terraform platform owner:** if HCP Terraform is back, pull the audit trail at once; 5 Dec events expire on 19 Dec.
-- [ ] **On restoration · Terraform platform owner:** collect the audit trail, runs, state versions and inventory, then re-run `analyze`.
-- [ ] **Before relying on output · SOC:** feed the recorded logs of one past approved HCP Terraform apply and one past GitHub deploy through `analyze`, without starting a new deployment, and confirm both come out attributed and quiet.
+1. **Day 0 · Terraform platform owner:** ask the vendor in writing to preserve the audit trail, run history and state-version history from the start of the hunting window.
+2. **Day 0 · DevSecOps:** export the GitHub audit log with `workflows.*` events, and confirm the audit-log stream.
+3. **Day 0 · IAM:** export Entra service-principal and managed-identity sign-ins and audit logs.
+4. **Day 0 · Cloud security:** copy Google Cloud Data Access entries out of `_Default`. Each day's delay loses another day of entries.
+5. **Day 1 · Incident lead:** request a DPIA from your privacy office. Until it is approved, hold cross-source joins of people, IP matching across clouds (scenario J) and any transfer of IPs across residency boundaries.
+6. **Day 1 · Incident lead:** answer the nine exposure questions and rate each path.
+7. **Day 1 · SOC:** run the cutoff hunts `AWS-STS-003`, `AZ-SIGNIN-006` and `GCP-IMP-003`. Run `TFC-RUN-002` on a vendor export, or once service returns.
+8. **Day 1 · Cloud security and IAM:** build the identity inventory and change-record extract; pass `validate-config`.
+9. **Day 2 · IAM:** run `review-trust` and `NHI-001` to `003`; record last-used data; schedule rotation of probable exposures.
+10. **Day 2 · SOC:** run the W1 to W5 query packs in the SIEM and feed the exports to `analyze`.
+11. **Day 2 · Alibaba Cloud owner (if in scope):** run the mainland-China pass inside the region.
+12. **Before the shortest retention runs out · Terraform platform owner:** if the vendor service is back, pull its audit trail at once. In HCSEC-2026-64, 5 Dec events expired on 19 Dec.
+13. **On restoration · Terraform platform owner:** collect the audit trail, runs, state versions and inventory, then re-run `analyze`.
+14. **Before relying on output · SOC:** feed the recorded logs of one past approved HCP Terraform apply and one past GitHub deploy through `analyze`, without starting a new deployment, and confirm both come out attributed and quiet.
 
 ## Sources
 
